@@ -1,0 +1,25 @@
+# --- secrets: never commit ---
+email_config.json
+inbox.yaml
+.env
+
+# --- private data: CVs, scores, candidate records ---
+input/
+input_scanned/
+output*/
+.email_seen_uids.json
+.last_run.json
+.last_results.json
+
+# --- internal docs ---
+Resume_Agent_Overview.pptx
+
+# --- logs ---
+*.log
+
+# --- generated / local machine ---
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+.vscode/

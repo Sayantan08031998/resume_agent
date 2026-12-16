@@ -1,0 +1,635 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Resume Analysis Agent</title>
+<style>
+  :root {
+    --bg: #0f1117; --panel: #171a23; --panel2: #1e2230; --border: #2a2f40;
+    --text: #e6e9f2; --muted: #8b93a7; --accent: #6c8cff; --accent2: #4f6ef7;
+    --green: #34d399; --red: #f87171; --amber: #fbbf24;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: var(--bg); color: var(--text); font-family: 'SF Pro Text', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; min-height: 100vh; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 18px 28px; border-bottom: 1px solid var(--border); background: var(--panel); position: sticky; top: 0; z-index: 10; }
+  .logo { display: flex; align-items: center; gap: 12px; font-size: 19px; font-weight: 700; }
+  .logo .dot { width: 12px; height: 12px; border-radius: 50%; background: linear-gradient(135deg, var(--accent), var(--green)); }
+  .logo small { color: var(--muted); font-weight: 400; font-size: 12px; }
+  main { max-width: 1280px; margin: 0 auto; padding: 26px 28px 80px; }
+
+  /* stats */
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 14px; margin-bottom: 24px; }
+  .stat { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
+  .stat .num { font-size: 30px; font-weight: 800; }
+  .stat .lbl { color: var(--muted); font-size: 12.5px; margin-top: 2px; text-transform: uppercase; letter-spacing: .4px; }
+  .stat.green .num { color: var(--green); } .stat.red .num { color: var(--red); } .stat.amber .num { color: var(--amber); }
+
+  /* panels + tabs */
+  .tabs { display: flex; gap: 6px; margin-bottom: 18px; flex-wrap: wrap; }
+  .tab { background: var(--panel); border: 1px solid var(--border); color: var(--muted); padding: 9px 18px; border-radius: 999px; cursor: pointer; font-size: 13.5px; font-weight: 600; transition: all .15s; }
+  .tab:hover { color: var(--text); }
+  .tab.active { background: var(--accent2); border-color: var(--accent2); color: #fff; }
+  .panel { display: none; }
+  .panel.active { display: block; animation: fade .18s ease; }
+  @keyframes fade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; } }
+
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 20px 22px; margin-bottom: 18px; }
+  .card h3 { font-size: 15px; margin-bottom: 14px; display: flex; align-items: center; gap: 8px; }
+  .card h3 .hint { color: var(--muted); font-weight: 400; font-size: 12px; }
+
+  /* buttons + inputs */
+  button.primary { background: linear-gradient(135deg, var(--accent2), var(--accent)); color: #fff; border: 0; padding: 11px 22px; border-radius: 10px; font-size: 14px; font-weight: 700; cursor: pointer; transition: filter .15s; }
+  button.primary:hover { filter: brightness(1.12); }
+  button.primary:disabled { opacity: .45; cursor: not-allowed; }
+  button.ghost { background: transparent; border: 1px solid var(--border); color: var(--text); padding: 9px 16px; border-radius: 10px; cursor: pointer; font-size: 13px; }
+  button.ghost:hover { border-color: var(--accent); }
+  input, select, textarea { background: var(--panel2); border: 1px solid var(--border); color: var(--text); border-radius: 9px; padding: 9px 12px; font-size: 13.5px; font-family: inherit; width: 100%; }
+  input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 5px; font-weight: 600; text-transform: uppercase; letter-spacing: .4px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 18px; }
+  .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 0 18px; }
+  @media (max-width: 800px) { .grid2, .grid3 { grid-template-columns: 1fr; } }
+
+  /* chips */
+  .chips { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 8px; }
+  .chip { background: var(--panel2); border: 1px solid var(--border); border-radius: 999px; padding: 5px 12px; font-size: 12.5px; display: inline-flex; align-items: center; gap: 7px; }
+  .chip .x { cursor: pointer; color: var(--muted); font-weight: 800; } .chip .x:hover { color: var(--red); }
+  .chip.req { border-color: #3b5bdb; } .chip.pref { border-color: #2f9e44; }
+  .tag { padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .tag.ok { background: rgba(52,211,153,.14); color: var(--green); }
+  .tag.no { background: rgba(248,113,113,.13); color: var(--red); }
+
+  /* dropzone */
+  .drop { border: 2px dashed var(--border); border-radius: 14px; padding: 42px 20px; text-align: center; color: var(--muted); transition: all .18s; cursor: pointer; }
+  .drop.hover { border-color: var(--accent); background: rgba(108,140,255,.06); color: var(--text); }
+  .drop .big { font-size: 38px; margin-bottom: 8px; }
+  .filelist { margin-top: 14px; display: flex; flex-direction: column; gap: 7px; }
+  .filerow { display: flex; justify-content: space-between; align-items: center; background: var(--panel2); border: 1px solid var(--border); border-radius: 9px; padding: 9px 14px; font-size: 13.5px; }
+  .filerow .del { color: var(--muted); cursor: pointer; } .filerow .del:hover { color: var(--red); }
+
+  /* table */
+  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  th { text-align: left; color: var(--muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: .5px; padding: 10px 12px; border-bottom: 1px solid var(--border); cursor: pointer; user-select: none; white-space: nowrap; }
+  th:hover { color: var(--text); }
+  td { padding: 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  tr.rowsel { cursor: pointer; } tr.rowsel:hover td { background: rgba(108,140,255,.05); }
+  .score-pill { font-weight: 800; font-size: 14px; padding: 4px 12px; border-radius: 999px; display: inline-block; }
+  .sp-hi { background: rgba(52,211,153,.15); color: var(--green); }
+  .sp-mid { background: rgba(251,191,36,.14); color: var(--amber); }
+  .sp-lo { background: rgba(248,113,113,.13); color: var(--red); }
+
+  /* modal */
+  .overlay { position: fixed; inset: 0; background: rgba(5,8,15,.72); display: none; align-items: flex-start; justify-content: center; z-index: 50; padding: 40px 16px; overflow-y: auto; }
+  .overlay.show { display: flex; }
+  .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 16px; max-width: 760px; width: 100%; padding: 26px 28px; }
+  .modal h2 { font-size: 20px; margin-bottom: 4px; }
+  .modal .sub { color: var(--muted); font-size: 13px; margin-bottom: 18px; }
+  .bars { display: flex; flex-direction: column; gap: 10px; margin: 16px 0; }
+  .bar-row { display: grid; grid-template-columns: 110px 1fr 46px; align-items: center; gap: 12px; font-size: 12.5px; }
+  .bar-bg { background: var(--panel2); border-radius: 999px; height: 10px; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent2), var(--accent)); transition: width .4s ease; }
+  .close-x { float: right; background: none; border: 0; color: var(--muted); font-size: 22px; cursor: pointer; } .close-x:hover { color: var(--text); }
+
+  /* toast */
+  #toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%) translateY(80px); background: var(--panel2); border: 1px solid var(--border); color: var(--text); padding: 12px 22px; border-radius: 12px; font-size: 13.5px; opacity: 0; transition: all .25s; z-index: 99; box-shadow: 0 8px 30px rgba(0,0,0,.4); }
+  #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .spin { display: inline-block; width: 15px; height: 15px; border: 2px solid rgba(255,255,255,.35); border-top-color: #fff; border-radius: 50%; animation: rot .7s linear infinite; vertical-align: -3px; margin-right: 8px; }
+  @keyframes rot { to { transform: rotate(360deg); } }
+  .empty { text-align: center; color: var(--muted); padding: 46px 0; font-size: 14px; }
+  .mono { font-family: 'SF Mono', ui-monospace, Menlo, monospace; font-size: 12.5px; }
+  .report-body { background: var(--panel2); border: 1px solid var(--border); border-radius: 10px; padding: 20px; white-space: pre-wrap; font-size: 12.5px; line-height: 1.65; max-height: 65vh; overflow-y: auto; }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="logo"><span class="dot"></span> Resume Analysis Agent <small id="ver"></small></div>
+  <button class="primary" id="analyzeBtn" onclick="runAnalysis()">⚡ Run Analysis</button>
+</header>
+
+<main>
+  <!-- JOB POSTING GATE BANNER -->
+  <div class="card" id="jobGate" style="display:none; border-color:var(--amber);">
+    <h3 style="color:var(--amber);">⚠ Job posting needs attention</h3>
+    <div id="jobGateMsg" style="margin-bottom:12px;font-size:13.5px;"></div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;">
+      <select id="jobPicker" style="max-width:420px;"></select>
+      <button class="primary" onclick="resolveJob()">🔗 Use this posting</button>
+      <input id="jobUrlInput" placeholder="…or paste a careers-page URL" style="max-width:340px;">
+      <button class="ghost" onclick="resolveJob(true)">Use pasted URL</button>
+    </div>
+  </div>
+
+  <!-- STATS -->
+  <div class="stats" id="stats">
+    <div class="stat"><div class="num" id="stTotal">—</div><div class="lbl">Resumes</div></div>
+    <div class="stat green"><div class="num" id="stShort">—</div><div class="lbl">Shortlisted</div></div>
+    <div class="stat red"><div class="num" id="stRej">—</div><div class="lbl">Rejected</div></div>
+    <div class="stat amber"><div class="num" id="stAvg">—</div><div class="lbl">Avg Score</div></div>
+    <div class="stat"><div class="num" id="stCutoff">—</div><div class="lbl">Cutoff</div></div>
+  </div>
+
+  <!-- TABS -->
+  <div class="tabs">
+    <div class="tab active" data-tab="results">📊 Results</div>
+    <div class="tab" data-tab="upload">📁 Upload</div>
+    <div class="tab" data-tab="job">🎯 Job Requirements</div>
+    <div class="tab" data-tab="agent">🧠 Agent Trajectory</div>
+    <div class="tab" data-tab="report">📄 Report</div>
+  </div>
+
+  <!-- RESULTS -->
+  <section class="panel active" id="panel-results">
+    <div class="card">
+      <h3>Ranked candidates <span class="hint">click a row for the full scorecard</span></h3>
+      <div style="display:flex;gap:10px;margin-bottom:14px;flex-wrap:wrap;">
+        <input id="search" placeholder="Search name / skill / email…" style="max-width:300px;" oninput="renderTable()">
+        <select id="filterDec" style="max-width:170px;" onchange="renderTable()">
+          <option value="">All decisions</option><option>SHORTLIST</option><option>REJECT</option><option>ON_HOLD</option><option>ERROR</option>
+        </select>
+      </div>
+      <div id="tableWrap"><div class="empty">No analysis yet — upload resumes and hit <b>Run Analysis</b>.</div></div>
+    </div>
+  </section>
+
+  <!-- UPLOAD -->
+  <section class="panel" id="panel-upload">
+    <div class="card">
+      <h3>Upload resumes</h3>
+      <div class="drop" id="drop">
+        <div class="big">📄</div>
+        <div><b>Drag &amp; drop</b> resumes here or click to browse<br>
+        <small>.pdf · .docx · .md · .txt — up to 15MB each</small></div>
+        <input type="file" id="fileInput" multiple accept=".pdf,.docx,.md,.markdown,.txt" style="display:none;">
+      </div>
+      <div class="filelist" id="fileList"></div>
+    </div>
+  </section>
+
+  <!-- JOB CONFIG -->
+  <section class="panel" id="panel-job">
+    <div class="card">
+      <h3>Job requirements <span class="hint">changes are saved to config.yaml and used on the next run</span></h3>
+      <div class="grid3">
+        <div><label>Job title</label><input id="cfgTitle"></div>
+        <div><label>Seniority</label>
+          <select id="cfgSeniority"><option>junior</option><option>mid</option><option>senior</option><option>lead</option><option>staff</option><option>principal</option></select>
+        </div>
+        <div><label>Education level</label>
+          <select id="cfgEdu"><option value="high_school">High school</option><option value="associate">Associate</option><option value="bachelor">Bachelor</option><option value="master">Master</option><option value="doctorate">Doctorate</option></select>
+        </div>
+      </div>
+      <div class="grid3">
+        <div><label>Min years experience</label><input id="cfgMinYrs" type="number" min="0" step="1"></div>
+        <div><label>Preferred years</label><input id="cfgPrefYrs" type="number" min="0" step="1"></div>
+        <div><label>Shortlist cutoff score</label><input id="cfgCutoff" type="number" min="0" max="100" step="1"></div>
+      </div>
+      <label>Required skills <span style="text-transform:none;font-weight:400;">(drive 80% of the skills score)</span></label>
+      <input id="reqSkillInput" list="skillList" placeholder="Type a skill and press Enter…">
+      <div class="chips" id="reqChips"></div>
+      <label>Preferred skills</label>
+      <input id="prefSkillInput" list="skillList" placeholder="Type a skill and press Enter…">
+      <div class="chips" id="prefChips"></div>
+      <label>Domain keywords</label>
+      <input id="kwInput" placeholder="e.g. microservices — press Enter…">
+      <div class="chips" id="kwChips"></div>
+      <datalist id="skillList"></datalist>
+      <div style="margin-top:22px;display:flex;gap:10px;">
+        <button class="primary" onclick="saveJob()">💾 Save Requirements</button>
+        <button class="ghost" onclick="loadConfig()">↺ Reload</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- AGENT TRAJECTORY -->
+  <section class="panel" id="panel-agent">
+    <div class="card">
+      <h3>Agent run trajectory <span class="hint">plan → act → observe → reflect — the full audit trail</span></h3>
+      <div id="trajMeta" class="empty">Run an analysis to see the agent's reasoning trail.</div>
+      <div id="trajSteps"></div>
+    </div>
+    <div class="card" id="trajJudgCard" style="display:none;">
+      <h3>Evidence judgments <span class="hint">every skill credit is cited back to the resume</span></h3>
+      <div id="trajJudgments"></div>
+    </div>
+  </section>
+
+  <!-- REPORT -->
+  <section class="panel" id="panel-report">
+    <div class="card">
+      <h3>Summary report (markdown) <span class="hint">also written to output/summary_report.md</span></h3>
+      <div class="report-body mono" id="reportBody">Run an analysis to generate the report.</div>
+    </div>
+    <div class="card">
+      <h3>Visual report <span class="hint">charts + executive summary — opens in a new tab</span></h3>
+      <button class="ghost" onclick="openVisualReport()">📈 Open visual report</button>
+    </div>
+  </section>
+</main>
+
+<!-- MODAL -->
+<div class="overlay" id="overlay" onclick="if(event.target===this)closeModal()">
+  <div class="modal" id="modalBody"></div>
+</div>
+<div id="toast"></div>
+
+<script>
+// ------------------------------------------------------------- state
+let RESULTS = [];
+let CATALOG = [];
+let cfg = null;
+let sortKey = 'score', sortDir = -1;
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+function toast(msg, ms = 2600) {
+  const t = $('toast'); t.textContent = msg; t.classList.add('show');
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), ms);
+}
+
+// ------------------------------------------------------------- tabs
+document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
+  document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
+  document.querySelectorAll('.panel').forEach(x => x.classList.remove('active'));
+  t.classList.add('active'); $('panel-' + t.dataset.tab).classList.add('active');
+  if (t.dataset.tab === 'report') loadReport();
+  if (t.dataset.tab === 'upload') refreshFiles();
+  if (t.dataset.tab === 'agent') loadTrajectory();
+});
+
+// ------------------------------------------------------------- api
+async function api(path, opts = {}) {
+  const res = await fetch(path, opts);
+  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || res.statusText);
+  return res.json();
+}
+
+async function boot() {
+  try {
+    const [health, skills] = await Promise.all([api('/api/health'), api('/api/skills')]);
+    $('ver').textContent = 'v' + health.version;
+    CATALOG = Object.values(skills.categories).flat().sort();
+    $('skillList').innerHTML = CATALOG.map(s => `<option value="${esc(s)}">`).join('');
+    await loadConfig();
+    await refreshFiles();
+    await checkJobGate();
+    const r = await api('/api/results').catch(() => null);
+    if (r && r.results && r.results.length) { RESULTS = r.results; renderAll(); }
+  } catch (e) { toast('⚠ ' + e.message); }
+}
+
+// ------------------------------------------------------------- job gate
+async function checkJobGate() {
+  let j;
+  try { j = await api('/api/jobs'); } catch (e) { $('jobGate').style.display = 'none'; return; }
+  const v = j.validation;
+  if (v.status === 'ok') { $('jobGate').style.display = 'none'; return; }
+
+  $('jobGate').style.display = '';
+  if (v.status === 'missing') {
+    $('jobGateMsg').innerHTML =
+      'No job posting is configured. <b>Send the job posting from the careers page</b> — ' +
+      'pick one below or paste its URL.';
+  } else {
+    $('jobGateMsg').innerHTML =
+      `The configured job <b>“${esc(v.configured)}”</b> does not match any opening on the careers page. ` +
+      '<b>Send the name matching the job portal</b> — choose from the live openings below.';
+  }
+  const list = v.available || [];
+  $('jobPicker').innerHTML = list.map(o =>
+    `<option value="${esc(o.slug)}">${esc(o.title)} (${esc(o.slug)})</option>`).join('');
+}
+
+async function resolveJob(useUrl = false) {
+  const choice = useUrl ? $('jobUrlInput').value.trim() : $('jobPicker').value;
+  if (!choice) { toast('Pick a job or paste a URL first'); return; }
+  try {
+    const r = await api('/api/jobs/resolve', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ choice }),
+    });
+    toast(`✅ Rubric synced to “${r.title}”`);
+    $('jobGate').style.display = 'none';
+    await loadConfig();
+  } catch (e) { toast('⚠ ' + e.message, 4000); }
+}
+
+async function loadConfig() {
+  cfg = await api('/api/config');
+  $('cfgTitle').value = cfg.job.title || '';
+  $('cfgSeniority').value = cfg.job.seniority || 'mid';
+  $('cfgEdu').value = cfg.job.education_level || 'bachelor';
+  $('cfgMinYrs').value = cfg.job.min_years_experience ?? 0;
+  $('cfgPrefYrs').value = cfg.job.preferred_years_experience ?? 0;
+  $('cfgCutoff').value = cfg.thresholds.shortlist_score ?? 60;
+  renderChips('reqChips', cfg.job.required_skills || [], 'req');
+  renderChips('prefChips', cfg.job.preferred_skills || [], 'pref');
+  renderChips('kwChips', cfg.job.domain_keywords || [], '');
+  $('stCutoff').textContent = cfg.thresholds.shortlist_score ?? 60;
+}
+
+async function saveJob() {
+  const payload = {
+    job: {
+      title: $('cfgTitle').value.trim(),
+      seniority: $('cfgSeniority').value,
+      education_level: $('cfgEdu').value,
+      min_years_experience: +$('cfgMinYrs').value || 0,
+      preferred_years_experience: +$('cfgPrefYrs').value || 0,
+      required_skills: chipVals('reqChips'),
+      preferred_skills: chipVals('prefChips'),
+      domain_keywords: chipVals('kwChips'),
+    },
+    thresholds: { shortlist_score: +$('cfgCutoff').value || 60 },
+  };
+  try {
+    await api('/api/config', { method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload) });
+    toast('✅ Requirements saved'); await loadConfig();
+  } catch (e) { toast('⚠ ' + e.message); }
+}
+
+// ------------------------------------------------------------- chips
+function renderChips(id, items, cls) {
+  $(id).innerHTML = items.map(v =>
+    `<span class="chip ${cls}" data-v="${esc(v)}">${esc(v)} <span class="x" onclick="rmChip(this)">✕</span></span>`).join('');
+}
+function chipVals(id) { return [...$(id).querySelectorAll('.chip')].map(c => c.dataset.v); }
+function rmChip(x) { x.parentElement.remove(); }
+function wireChipInput(inputId, chipId, cls) {
+  $(inputId).addEventListener('keydown', e => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const v = e.target.value.trim().toLowerCase();
+      if (!v) return;
+      const cur = chipVals(chipId);
+      if (!cur.includes(v)) { cur.push(v); renderChips(chipId, cur, cls); }
+      e.target.value = '';
+    }
+  });
+}
+wireChipInput('reqSkillInput', 'reqChips', 'req');
+wireChipInput('prefSkillInput', 'prefChips', 'pref');
+wireChipInput('kwInput', 'kwChips', '');
+
+// ------------------------------------------------------------- upload
+const drop = $('drop'), fileInput = $('fileInput');
+drop.onclick = () => fileInput.click();
+drop.ondragover = e => { e.preventDefault(); drop.classList.add('hover'); };
+drop.ondragleave = () => drop.classList.remove('hover');
+drop.ondrop = e => { e.preventDefault(); drop.classList.remove('hover'); uploadFiles(e.dataTransfer.files); };
+fileInput.onchange = () => { uploadFiles(fileInput.files); fileInput.value = ''; };
+
+async function uploadFiles(files) {
+  if (!files.length) return;
+  const fd = new FormData();
+  [...files].forEach(f => fd.append('files', f));
+  $('analyzeBtn').disabled = true;
+  try {
+    const r = await api('/api/upload', { method: 'POST', body: fd });
+    const ok = r.saved.length, bad = r.rejected.length;
+    toast(`📤 Uploaded ${ok} file(s)` + (bad ? ` — ${bad} rejected` : ''));
+    await refreshFiles();
+
+    // background analysis was auto-triggered → follow it and show decisions
+    if (r.analysis && r.analysis.status === 'started') {
+      toast('🤖 Screening started — results will appear below');
+      await pollAnalysis();
+      const done = await api('/api/results');   // fetch fresh results (read-only)
+      RESULTS = done.results;
+      renderAll();
+      await refreshFiles();                     // re-render upload list WITH decisions
+      // jump straight to the Results tab so the decision is visible
+      document.querySelector('[data-tab="results"]').click();
+      const s = done.results.filter(x => x.decision === 'SHORTLIST').length;
+      const j = done.results.filter(x => x.decision === 'REJECT').length;
+      toast(`✅ Screening done — ${s} shortlisted, ${j} rejected`);
+    }
+  } catch (e) { toast('⚠ ' + e.message); }
+  $('analyzeBtn').disabled = false;
+}
+
+// poll /api/analysis-status until the background run finishes
+async function pollAnalysis() {
+  for (let i = 0; i < 120; i++) {           // up to ~10 min
+    await new Promise(res => setTimeout(res, 5000));
+    let s;
+    try { s = await api('/api/analysis-status'); } catch (e) { continue; }
+    if (!s.running) return s;
+  }
+  return null;
+}
+
+async function refreshFiles() {
+  try {
+    const r = await api('/api/resumes');
+    $('fileList').innerHTML = r.resumes.length
+      ? r.resumes.map(f => {
+          const d = f.decision;
+          const badge = d === 'SHORTLIST' ? '<span class="tag ok">✔ SHORTLIST</span>'
+                      : d === 'REJECT'     ? '<span class="tag no">✖ REJECTED</span>'
+                      : d === 'ON_HOLD'    ? '<span class="tag" style="color:var(--amber);background:#fff7e6">⏳ ON HOLD</span>'
+                      : '<span class="tag" style="color:var(--muted)">… pending</span>';
+          const score = (f.score !== null && f.score !== undefined) ? ` · ${f.score}` : '';
+          const role = f.target_role ? `<br><small style="color:var(--muted)">for ${esc(f.target_role)}</small>` : '';
+          return `<div class="filerow"><span>📄 ${esc(f.name)}<br><small style="color:var(--muted)">${badge}${score}</small>${role}</span><span style="color:var(--muted)">${f.size_kb} KB &nbsp; <span class="del" onclick="delFile('${esc(f.name)}')">✕ remove</span></span></div>`;
+        }).join('')
+      : '<div class="empty">No resumes in input/ yet.</div>';
+    $('stTotal').textContent = r.count;
+  } catch (e) { console.error(e); }
+}
+
+async function delFile(name) {
+  if (!confirm(`Remove ${name} from input?`)) return;
+  try { await api('/api/resumes/' + encodeURIComponent(name), { method: 'DELETE' }); await refreshFiles(); }
+  catch (e) { toast('⚠ ' + e.message); }
+}
+
+// ------------------------------------------------------------- analyze
+async function runAnalysis() {
+  const btn = $('analyzeBtn');
+  btn.disabled = true; btn.innerHTML = '<span class="spin"></span>Analyzing…';
+  try {
+    await checkJobGate();                       // refresh gate state first
+    if ($('jobGate').style.display !== 'none') {
+      toast('⚠ Fix the job posting first (see banner at top)', 4000);
+      btn.disabled = false; btn.innerHTML = '⚡ Run Analysis';
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    const r = await api('/api/analyze', { method: 'POST' });
+    RESULTS = r.results;
+    renderAll();
+    toast(`✅ ${r.processed} processed — ${r.shortlisted} shortlisted, ${r.rejected} rejected (${Math.round(r.duration_ms / 1000)}s)`);
+  } catch (e) { toast('⚠ ' + e.message, 5000); }
+  btn.disabled = false; btn.innerHTML = '⚡ Run Analysis';
+}
+
+// ------------------------------------------------------------- render
+function renderAll() {
+  const scored = RESULTS.filter(r => (r.adjusted_score ?? r.score) !== null && (r.adjusted_score ?? r.score) !== undefined);
+  $('stTotal').textContent = RESULTS.length;
+  $('stShort').textContent = RESULTS.filter(r => r.decision === 'SHORTLIST').length;
+  $('stRej').textContent = RESULTS.filter(r => r.decision === 'REJECT').length;
+  $('stAvg').textContent = scored.length ? (scored.reduce((a, r) => a + (r.adjusted_score ?? r.score), 0) / scored.length).toFixed(1) : '—';
+  renderTable();
+}
+
+function renderTable() {
+  const q = $('search').value.toLowerCase(), dec = $('filterDec').value;
+  let rows = RESULTS.filter(r =>
+    (!dec || r.decision === dec) &&
+    (!q || (r.name + ' ' + (r.skills || []).join(' ') + ' ' + (r.email || '')).toLowerCase().includes(q)));
+  rows.sort((a, b) => ((a[sortKey] ?? 0) - (b[sortKey] ?? 0)) * sortDir);
+  if (sortKey === 'name') rows.sort((a, b) => a.name.localeCompare(b.name) * sortDir);
+
+  if (!rows.length) { $('tableWrap').innerHTML = '<div class="empty">No matching candidates.</div>'; return; }
+  $('tableWrap').innerHTML = `<table>
+    <thead><tr>
+      <th onclick="setSort('name')">Candidate ${sortKey==='name'?(sortDir>0?'▲':'▼'):''}</th>
+      <th onclick="setSort('score')">Score ${sortKey==='score'?(sortDir>0?'▲':'▼'):''}</th>
+      <th onclick="setSort('experience_years')">Exp ${sortKey==='experience_years'?(sortDir>0?'▲':'▼'):''}</th>
+      <th>Required skills</th>
+      <th onclick="setSort('decision')">Decision ${sortKey==='decision'?(sortDir>0?'▲':'▼'):''}</th>
+    </tr></thead>
+    <tbody>${rows.map(rowHtml).join('')}</tbody></table>`;
+}
+function setSort(k) { sortDir = (sortKey === k) ? -sortDir : -1; sortKey = k; renderTable(); }
+
+function pill(score) {
+  if (score === null || score === undefined) return '<span class="score-pill sp-lo">ERR</span>';
+  const cls = score >= 75 ? 'sp-hi' : score >= 50 ? 'sp-mid' : 'sp-lo';
+  return `<span class="score-pill ${cls}">${score}</span>`;
+}
+
+function rowHtml(r) {
+  const reqTot = (r.matched_required?.length || 0) + (r.missing_required?.length || 0);
+  const reqCell = reqTot ? `${r.matched_required.length}/${reqTot}` : '—';
+  const score = r.adjusted_score ?? r.score;
+  const decTag = r.decision === 'SHORTLIST' ? '<span class="tag ok">SHORTLIST</span>'
+               : r.decision === 'ON_HOLD' ? '<span class="tag no" style="color:var(--amber);background:#fff7e6">ON_HOLD</span>'
+               : r.decision === 'ERROR' ? '<span class="tag no" style="color:var(--amber)">ERROR</span>'
+               : '<span class="tag no">REJECT</span>';
+  return `<tr class="rowsel" onclick="openDetail('${esc(r.id)}')">
+    <td><b>${esc(r.name)}</b><br><small style="color:var(--muted)">${esc(r.file)}</small></td>
+    <td>${score === null || score === undefined ? '<span class="tag no" style="color:var(--muted)">—</span>' : pill(score)}</td>
+    <td>${r.experience_years ?? 0}y</td>
+    <td>${reqCell}</td>
+    <td>${decTag}</td></tr>`;
+}
+
+// ------------------------------------------------------------- modal
+function closeModal() { $('overlay').classList.remove('show'); }
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
+
+function openDetail(id) {
+  const r = RESULTS.find(x => x.id === id);
+  if (!r) return;
+  const b = r.breakdown || {};
+  const bar = (label, val) => `<div class="bar-row"><span style="color:var(--muted)">${label}</span>
+    <div class="bar-bg"><div class="bar-fill" style="width:${val ?? 0}%"></div></div><b>${val ?? 0}</b></div>`;
+  const chipsHtml = (items, ok) => items?.length
+    ? items.map(s => `<span class="chip" style="border-color:${ok ? 'var(--green)' : 'var(--red)'}">${esc(s)}</span>`).join('') : '<span style="color:var(--muted)">none</span>';
+
+  $('modalBody').innerHTML = `
+    <button class="close-x" onclick="closeModal()">✕</button>
+    <h2>${esc(r.name)}</h2>
+    <div class="sub">${esc(r.max_job_title || '—')} · ${r.experience_years}y exp · ${esc(r.email || 'no email')}
+      ${r.routed_to ? ` · <a href="/api/download/${esc(r.routed_to)}" style="color:var(--accent)">routed file</a>` : ''}</div>
+    <div style="display:flex;gap:14px;align-items:center;margin-bottom:6px;flex-wrap:wrap;">
+      ${pill(r.adjusted_score ?? r.score)}
+      ${r.decision === 'SHORTLIST' ? '<span class="tag ok">SHORTLIST — next round</span>' : '<span class="tag no">REJECTED</span>'}
+      ${r.rule_score != null && r.adjusted_score != null && r.rule_score !== r.adjusted_score
+        ? `<span style="color:var(--muted);font-size:12px;">rule engine ${r.rule_score} → agent-adjusted ${r.adjusted_score}</span>` : ''}
+    </div>
+    ${(r.audit_findings || []).length ? `<div style="margin:10px 0;">
+      <b style="font-size:12.5px;color:var(--muted);">AGENT SELF-AUDIT FINDINGS</b>
+      ${r.audit_findings.map(f => `<div style="font-size:12.5px;padding:4px 0;color:var(--muted);">
+        ${f.severity === 'error' ? '🔴' : f.severity === 'warn' ? '🟡' : '🔵'} ${esc(f.message)}
+        ${f.delta ? ` <i>(score ${f.delta > 0 ? '+' : ''}${f.delta})</i>` : ''}</div>`).join('')}
+    </div>` : ''}
+    <div class="bars">
+      ${bar('Skills', b.skills)}${bar('Experience', b.experience)}${bar('Education', b.education)}
+      ${bar('Keywords', b.keywords)}${bar('Quality', b.quality)}
+    </div>
+    <h3 style="font-size:13px;margin:14px 0 6px;">Matched required (${r.matched_required?.length || 0})</h3>
+    <div class="chips">${chipsHtml(r.matched_required, true)}</div>
+    <h3 style="font-size:13px;margin:14px 0 6px;">Missing required (${r.missing_required?.length || 0})</h3>
+    <div class="chips">${chipsHtml(r.missing_required, false)}</div>
+    <h3 style="font-size:13px;margin:14px 0 6px;">All detected skills (${r.skills?.length || 0})</h3>
+    <div class="chips">${r.skills?.map(s => `<span class="chip">${esc(s)}</span>`).join('') || '<span style="color:var(--muted)">none</span>'}</div>
+    <h3 style="font-size:13px;margin:14px 0 6px;">Reasons</h3>
+    <ul style="color:var(--muted);font-size:13px;line-height:1.7;padding-left:18px;">${(r.reasons || []).map(x => `<li>${esc(x)}</li>`).join('')}</ul>`;
+  $('overlay').classList.add('show');
+}
+
+// ------------------------------------------------------------- report
+async function loadReport() {
+  try {
+    const r = await api('/api/report');
+    $('reportBody').textContent = r.markdown;
+  } catch (e) { $('reportBody').textContent = 'No report yet — run an analysis first.'; }
+}
+
+function openVisualReport() { window.open('/api/report/visual', '_blank'); }
+
+// ------------------------------------------------------------- trajectory
+async function loadTrajectory() {
+  let traj;
+  try { traj = await api('/api/trajectory'); }
+  catch (e) { $('trajMeta').textContent = 'No run yet — run an analysis first.'; return; }
+
+  const marks = { done: '✓', failed: '✗', skipped: '⊘', pending: '·', running: '~' };
+  const nStrat = (traj.strategy_changes || []).length;
+  $('trajMeta').innerHTML = `<div style="color:var(--text)">
+      <b>Goal:</b> ${esc(traj.goal)}<br>
+      <span style="color:var(--muted)">run ${esc(traj.run_id)} · ${traj.steps.length} steps ·
+      ${nStrat} strategy change(s) · ${traj.elapsed_s}s</span></div>`;
+
+  $('trajSteps').innerHTML = `<table>
+    <thead><tr><th></th><th>Step</th><th>Purpose</th><th>Attempts</th><th>Status</th><th>Reflections</th></tr></thead>
+    <tbody>${traj.steps.map(s => `
+      <tr>
+        <td>${marks[s.status] || '?'}</td>
+        <td class="mono">${esc(s.name)}</td>
+        <td style="color:var(--muted)">${esc(s.purpose)}</td>
+        <td>${s.attempts}</td>
+        <td>${s.status === 'done' ? '<span class="tag ok">done</span>'
+             : s.status === 'failed' ? '<span class="tag no">failed</span>'
+             : `<span class="tag" style="background:var(--panel2);color:var(--muted)">${esc(s.status)}</span>`}</td>
+        <td style="color:var(--muted);font-size:12px;">${(s.reflections || []).map(esc).join('<br>')}${s.error ? '<br>⚠ ' + esc(s.error.slice(0, 70)) : ''}</td>
+      </tr>`).join('')}</tbody></table>`;
+
+  if (traj.strategy_changes?.length) {
+    $('trajSteps').innerHTML += `<div style="margin-top:12px;"><b style="font-size:13px;">Strategy changes</b>
+      ${traj.strategy_changes.map(c => `<div style="color:var(--amber);font-size:12.5px;padding:3px 0;">→ ${esc(c)}</div>`).join('')}</div>`;
+  }
+
+  // evidence judgments across candidates
+  const withJ = RESULTS.filter(r => r.judgments?.length);
+  if (withJ.length) {
+    $('trajJudgCard').style.display = '';
+    $('trajJudgments').innerHTML = withJ.map(r => `
+      <div style="margin-bottom:14px;">
+        <b style="font-size:13.5px;">${esc(r.name)}</b>
+        <span class="sub" style="color:var(--muted)"> rule ${r.rule_score} → adjusted ${r.adjusted_score}</span>
+        ${r.judgments.map(j => `
+          <div style="display:flex;gap:10px;padding:7px 0;border-bottom:1px solid var(--border);font-size:12.5px;">
+            <span style="min-width:110px;color:var(--muted)">${esc(j.claim)}</span>
+            <span style="min-width:90px;">${j.verdict === 'supported' ? '<span class="tag ok">supported</span>'
+              : j.verdict === 'uncertain' ? '<span class="tag" style="background:rgba(251,191,36,.15);color:var(--amber)">uncertain</span>'
+              : '<span class="tag no">unsupported</span>'}</span>
+            <span style="min-width:46px;color:var(--muted)">${(j.confidence * 100).toFixed(0)}%</span>
+            <span style="flex:1;color:var(--muted)">${esc((j.evidence && j.evidence[0]) || j.reasoning || '')}</span>
+          </div>`).join('')}
+      </div>`).join('');
+  } else {
+    $('trajJudgCard').style.display = 'none';
+  }
+}
+
+boot();
+</script>
+</body>
+</html>

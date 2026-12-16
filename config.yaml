@@ -1,0 +1,69 @@
+paths:
+  input_dir: input
+  output_root: output
+  shortlist_dir: output/shortlist
+  reject_dir: output/rejected
+  report_file: output/summary_report.md
+  log_file: output/agent.log
+weights:
+  skills: 0.4
+  experience: 0.25
+  education: 0.15
+  keywords: 0.1
+  overall_quality: 0.1
+thresholds:
+  shortlist_score: 60
+  min_years_experience: 2
+  min_skill_match_ratio: 0.5
+hard_rules:
+  require_contact_email: true
+  require_any_education: true
+job:
+  title: Software Engineer – Backend & Platform
+  department: Engineering
+  min_years_experience: 4
+  preferred_years_experience: 5
+  seniority: mid
+  education_level: bachelor
+  fields_of_study:
+  - computer science
+  - software engineering
+  - information technology
+  - computer engineering
+  - data science
+  required_skills:
+  - rust
+  preferred_skills:
+  - go
+  - python
+  - node.js
+  - typescript
+  - react
+  - next.js
+  - sql
+  - redis
+  - docker
+  - aws
+  - gcp
+  - azure
+  - linux
+  - ci/cd
+  - monitoring
+  - security
+  - message queues
+  - system design
+  domain_keywords:
+  - backend
+  - microservices
+  - agile
+  - cloud
+  - distributed systems
+  source_url: https://soket.ai/careers/jobs/full_stack_developer
+output:
+  write_feedback_files: true
+  copy_mode: true
+  include_debug_dump: false
+notifications:
+  reject_emails: true
+server:
+  auto_analyze: true

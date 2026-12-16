@@ -1,0 +1,11 @@
+{
+  "cv_inbox": {
+    "email": "your-cv-inbox@example.com",
+    "password": "app-password-here"
+  },
+  "hr_outbox": {
+    "email": "hr-notifier@example.com",
+    "password": "app-password-here",
+    "to": "hr-team@example.com"
+  }
+}
