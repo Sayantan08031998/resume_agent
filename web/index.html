@@ -130,15 +130,35 @@
 <body>
 
 <div id="loginScreen">
-  <form onsubmit="event.preventDefault(); signIn();">
+  <form id="signInForm" onsubmit="event.preventDefault(); signIn();">
     <h2>Sign in</h2>
     <div class="sub" style="color:var(--muted);font-size:13px;margin-bottom:14px;">Resume Analysis Agent</div>
     <label>Email</label><input id="loginEmail" type="email" autocomplete="username" required>
     <label>Password</label><input id="loginPass" type="password" autocomplete="current-password" required>
     <div id="loginErr" style="color:var(--red);font-size:13px;min-height:20px;margin-top:10px;"></div>
+    <div id="loginOk" style="color:var(--green);font-size:13px;"></div>
     <button class="primary" style="width:100%;margin-top:6px;">Sign in</button>
+    <div style="margin-top:12px;font-size:13px;"><a href="#" style="color:var(--accent)" onclick="event.preventDefault(); showLoginForm('forgotForm')">Forgot password?</a></div>
     <div style="color:var(--muted);font-size:12px;margin-top:14px;line-height:1.5;">No account? Ask whoever runs the server to add you with
       <span class="mono">agent.py user add</span>.</div>
+  </form>
+  <form id="forgotForm" style="display:none" onsubmit="event.preventDefault(); forgotPassword();">
+    <h2>Forgot password</h2>
+    <div class="sub" style="color:var(--muted);font-size:13px;margin-bottom:14px;">We'll email you a link to choose a new password.</div>
+    <label>Email</label><input id="forgotEmail" type="email" autocomplete="username" required>
+    <div id="forgotMsg" style="font-size:13px;min-height:20px;margin-top:10px;line-height:1.5;"></div>
+    <button class="primary" id="forgotBtn" style="width:100%;margin-top:6px;">Email me a reset link</button>
+    <div style="margin-top:12px;font-size:13px;"><a href="#" style="color:var(--accent)" onclick="event.preventDefault(); showLoginForm('signInForm')">Back to sign in</a></div>
+  </form>
+  <form id="resetForm" style="display:none" onsubmit="event.preventDefault(); resetPassword();">
+    <h2>Choose a new password</h2>
+    <div class="sub" id="resetFor" style="color:var(--muted);font-size:13px;margin-bottom:14px;"></div>
+    <label>New password</label><input id="resetPass" type="password" autocomplete="new-password" required minlength="10">
+    <label>Type it again</label><input id="resetPass2" type="password" autocomplete="new-password" required>
+    <div style="color:var(--muted);font-size:12px;margin-top:8px;">At least 10 characters, with letters and numbers or symbols.</div>
+    <div id="resetErr" style="color:var(--red);font-size:13px;min-height:20px;margin-top:10px;"></div>
+    <button class="primary" id="resetBtn" style="width:100%;margin-top:6px;">Save new password</button>
+    <div style="margin-top:12px;font-size:13px;"><a href="#" style="color:var(--accent)" onclick="event.preventDefault(); showLoginForm('signInForm')">Back to sign in</a></div>
   </form>
 </div>
 
@@ -183,6 +203,7 @@
     <div class="tab" data-tab="agent">🧠 Agent Trajectory</div>
     <div class="tab" data-tab="report">📄 Report</div>
     <div class="tab" data-tab="activity">🕘 Activity</div>
+    <div class="tab" data-tab="settings">⚙ Settings</div>
   </div>
 
   <!-- RESULTS -->
@@ -340,6 +361,24 @@
       <div id="retentionWrap"><div class="empty">Loading…</div></div>
     </div>
   </section>
+  <section class="panel" id="panel-settings">
+    <div class="card">
+      <h3>Email templates <span class="hint">the wording candidates receive. You can still edit each email before sending it</span></h3>
+      <div id="tplWrap"><div class="empty">Loading…</div></div>
+    </div>
+    <div class="card">
+      <h3>Daily digest <span class="hint">one email a day to HR with what needs attention</span></h3>
+      <div id="digestWrap"><div class="empty">Loading…</div></div>
+    </div>
+    <div class="card" id="accountsCard" style="display:none">
+      <h3>Accounts <span class="hint">who can sign in. Only admins see this</span></h3>
+      <div id="accountsWrap"><div class="empty">Loading…</div></div>
+    </div>
+    <div class="card">
+      <h3>Clean up <span class="hint">old "which role?" questions and files that aren't CVs</span></h3>
+      <div id="cleanupWrap"><div class="empty">Loading…</div></div>
+    </div>
+  </section>
 </main>
 
 <!-- MODAL -->
@@ -351,6 +390,7 @@
 <script>
 // ------------------------------------------------------------- state
 let RESULTS = [];
+let IS_ADMIN = false, ME = '';
 let CATALOG = [];
 let cfg = null;
 let ROLES = [];            // role rubrics from roles.yaml
@@ -376,6 +416,7 @@ document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
   if (t.dataset.tab === 'upload') { refreshFiles(); loadInbox(); }
   if (t.dataset.tab === 'agent') loadTrajectory();
   if (t.dataset.tab === 'activity') loadActivity();
+  if (t.dataset.tab === 'settings') loadSettings();
 });
 
 // ------------------------------------------------------------- api
@@ -387,9 +428,9 @@ async function api(path, opts = {}) {
 }
 
 // ------------------------------------------------------------- sign-in
-function showLogin() { $('loginScreen').classList.add('show'); setTimeout(() => $('loginEmail').focus(), 50); }
+function showLogin() { if (!RESET_TOKEN && $('resetForm').style.display === 'none') showLoginForm('signInForm'); }
 async function signIn() {
-  $('loginErr').textContent = '';
+  $('loginErr').textContent = ''; $('loginOk').textContent = '';
   try {
     await api('/api/login', { method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({ email: $('loginEmail').value, password: $('loginPass').value }) });
@@ -397,6 +438,54 @@ async function signIn() {
     $('loginScreen').classList.remove('show');
     boot();
   } catch (e) { $('loginErr').textContent = e.message; }
+}
+function showLoginForm(id) {
+  for (const f of ['signInForm', 'forgotForm', 'resetForm']) $(f).style.display = f === id ? '' : 'none';
+  $('loginScreen').classList.add('show');
+  const first = { signInForm: 'loginEmail', forgotForm: 'forgotEmail', resetForm: 'resetPass' }[id];
+  setTimeout(() => $(first).focus(), 50);
+}
+async function forgotPassword() {
+  const btn = $('forgotBtn');
+  btn.disabled = true;
+  try {
+    const out = await api('/api/password/forgot', { method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ email: $('forgotEmail').value }) });
+    $('forgotMsg').style.color = 'var(--text)';
+    $('forgotMsg').textContent = out.message;
+  } catch (e) {
+    $('forgotMsg').style.color = 'var(--red)';
+    $('forgotMsg').textContent = e.message;
+  }
+  btn.disabled = false;
+}
+let RESET_TOKEN = '';
+async function startReset(token) {
+  RESET_TOKEN = token;
+  history.replaceState(null, '', location.pathname);   // keep the link out of the history
+  showLoginForm('resetForm');
+  try {
+    const out = await api('/api/password/reset/check', { method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ token }) });
+    $('resetFor').textContent = 'For ' + out.email;
+  } catch (e) {
+    $('resetErr').textContent = e.message;
+    $('resetBtn').disabled = true;
+  }
+}
+async function resetPassword() {
+  $('resetErr').textContent = '';
+  if ($('resetPass').value !== $('resetPass2').value) { $('resetErr').textContent = "the two passwords don't match"; return; }
+  try {
+    const out = await api('/api/password/reset', { method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ token: RESET_TOKEN, password: $('resetPass').value }) });
+    RESET_TOKEN = '';
+    $('resetPass').value = $('resetPass2').value = '';
+    $('loginEmail').value = out.email;
+    showLoginForm('signInForm');
+    $('loginOk').textContent = 'Password changed. Sign in with the new one.';
+    setTimeout(() => $('loginPass').focus(), 60);
+  } catch (e) { $('resetErr').textContent = e.message; }
 }
 async function signOut() {
   await fetch('/api/logout', { method: 'POST' });
@@ -408,6 +497,8 @@ async function boot() {
   let who;
   try { who = await api('/api/me'); } catch (e) { return; }   // shows the sign-in screen
   $('userEmail').textContent = who.login_required ? who.email : 'sign-in off (this computer only)';
+  IS_ADMIN = !who.login_required || !!who.admin;
+  ME = who.email;
   $('signOutBtn').style.display = who.login_required ? '' : 'none';
   if ($('filterStage').options.length === 1)
     $('filterStage').innerHTML += Object.entries(STAGES).map(([k, v]) => `<option value="${k}">${v}</option>`).join('');
@@ -826,7 +917,8 @@ async function openBulk(kind) {
     <label>Send to (${p.recipients.length})</label>
     <div style="max-height:220px;overflow-y:auto;border:1px solid var(--border);border-radius:9px;padding:6px 12px;">
       ${p.recipients.length ? p.recipients.map(x => `<label class="recip"><input type="checkbox" class="bulkPick" value="${esc(x.id)}" checked onchange="bulkCount()">
-        <b>${esc(x.name)}</b> <span style="color:var(--muted)">${esc(x.email)} · ${esc(x.role)}</span></label>`).join('')
+        <b>${esc(x.name)}</b> <span style="color:var(--muted)">${esc(x.email)} · ${esc(x.role)}</span>
+        ${x.note ? `<span class="tag hold" title="${esc(x.note)}">⚠ emailed before</span>` : ''}</label>`).join('')
         : '<div class="empty" style="padding:14px 0;">Nobody to email: everyone here was already emailed or can\'t be.</div>'}
     </div>
     ${p.skipped.length ? `<details style="margin-top:8px;font-size:12.5px;color:var(--muted);"><summary>${p.skipped.length} left out</summary>
@@ -889,7 +981,8 @@ setInterval(() => { if (!$('loginScreen').classList.contains('show')) loadAlerts
 // ------------------------------------------------------------- activity
 const ACTION = { sign_in: 'Sign-in', email: 'Email', bulk_email: 'Bulk email', stage: 'Stage', role: 'Role',
   rubric: 'Rubric', config: 'Settings', upload: 'Upload', delete: 'Delete', export: 'Export',
-  retention_delete: 'Data deletion', undo: 'Undo' };
+  retention_delete: 'Data deletion', undo: 'Undo', account: 'Account', password: 'Password',
+  cleanup: 'Clean-up' };
 async function loadActivity() {
   try {
     const { entries } = await api('/api/audit');
@@ -981,7 +1074,40 @@ function emailButtons(r) {
     <button class="ghost sm go" ${off} onclick="composeEmail('${esc(r.id)}','advance')">Next stage</button>
     <button class="ghost sm stop" ${off} onclick="composeEmail('${esc(r.id)}','reject')">Reject</button></div>`;
 }
-const emailCell = r => r.emailed ? emailedTag(r) : emailButtons(r);
+function earlierTag(r) {
+  const e = r.emailed_before;
+  if (!e || r.emailed) return '';
+  const what = e.decision === 'ADVANCE' ? 'next-stage email' : 'rejection';
+  return `<span class="tag hold" title="${esc(`Sent a ${what} on ${(e.at || '').slice(0, 10)} for an earlier CV (${e.file || 'unknown file'}). Emailing again is allowed for this new CV.`)}">⚠ emailed before</span>`;
+}
+function askCell(r) {
+  const a = r.asked_role;
+  const noMail = !r.email ? 'disabled title="No email address on this CV"' : '';
+  if (!a) return `<div class="acts"><button class="ghost sm" ${noMail} onclick="askRole('${esc(r.id)}')">✉ Ask which role</button></div>`;
+  const tag = `<span class="tag mail" title="${esc('Asked by ' + (a.by || 'the agent') + ' on ' + a.at)}">✉ Asked for role ${esc((a.at || '').slice(0, 10))}</span>`;
+  const again = r.hold_kind === 'needs_role' && (a.count || 0) < 2
+    ? ` <button class="ghost sm" ${noMail} onclick="askRole('${esc(r.id)}')">Ask again</button>` : '';
+  return tag + again;
+}
+const emailCell = r => r.decision === 'ON_HOLD' ? askCell(r)
+  : r.emailed ? emailedTag(r) : emailButtons(r) + earlierTag(r);
+
+async function askRole(id) {
+  const r = RESULTS.find(x => x.id === id);
+  if (!r) return;
+  const open = ROLES.filter(x => x.status !== 'closed').length;
+  let msg = `Email ${r.name} (${r.email}) from the CV inbox, asking which of the ${open} open roles they are applying for?\n\n` +
+    `When they reply, the agent reads the answer and screens this CV against that role.`;
+  if (r.emailed_before) msg += `\n\nNote: ${r.emailed_before.decision === 'ADVANCE' ? 'a next-stage email' : 'a rejection'} was sent to them on ${(r.emailed_before.at || '').slice(0, 10)} for an earlier CV.`;
+  if (!confirm(msg)) return;
+  try {
+    const out = await api(`/api/candidates/${encodeURIComponent(id)}/ask-role`, {method: 'POST'});
+    Object.assign(r, {hold_kind: 'ask_sent', note: out.note, asked_role: out.asked_role});
+    renderAll();
+    if ($('overlay').classList.contains('show')) openDetail(id);
+    toast(`✅ Asked ${out.to} which role`, 4000);
+  } catch (e) { toast('⚠ ' + e.message, 6000); }
+}
 
 async function composeEmail(id, kind) {
   let p;
@@ -1059,10 +1185,11 @@ function openDetail(id) {
       ${r.rubric_status === 'draft' ? ' <span class="tag draft">draft rubric</span>' : ''}</div>` : ''}
     ${r.needs_review ? `<div class="notice"><b>⚑ Needs HR review:</b> ${esc(r.review_reason)}</div>` : ''}
     ${held ? `<div class="notice"><b>On hold:</b> ${esc(r.note || 'no role yet')}
-      ${r.draft ? `<br><span style="color:var(--muted)">Drafted question to the candidate: output/${esc(r.draft)}</span>` : ''}</div>` : ''}
+      ${r.hold_kind === 'needs_role' || r.asked_role ? `<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">${askCell(r)}</div>` : ''}
+      ${r.emailed_before ? `<div style="margin-top:6px;color:var(--muted)">⚠ ${esc(r.emailed_before.decision === 'ADVANCE' ? 'A next-stage email' : 'A rejection')} was sent to this person on ${esc((r.emailed_before.at || '').slice(0, 10))} for an earlier CV (${esc(r.emailed_before.file || '')}).</div>` : ''}</div>` : ''}
     ${assignBox}
     ${canEmail(r) ? `<div class="notice" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;background:var(--panel2);border-color:var(--border);">
-      <span><b style="color:var(--text)">Email candidate:</b></span>${emailButtons(r)}${emailedTag(r)}
+      <span><b style="color:var(--text)">Email candidate:</b></span>${emailButtons(r)}${emailedTag(r)}${earlierTag(r)}
       <span style="flex:1"></span><span><b style="color:var(--text)">Stage:</b></span>${stageCell(r)}</div>` : ''}
     ${held ? '' : `<div style="display:flex;gap:14px;align-items:center;margin-bottom:6px;flex-wrap:wrap;">
       ${pill(scoreOf(r))}
@@ -1158,7 +1285,185 @@ async function loadTrajectory() {
   }
 }
 
-boot();
+// ------------------------------------------------------------- settings tab
+function loadSettings() {
+  loadTemplates(); loadDigest(); loadCleanup();
+  $('accountsCard').style.display = IS_ADMIN ? '' : 'none';
+  if (IS_ADMIN) loadAccounts();
+}
+
+let TPL = null, TPL_KIND = 'reject';
+async function loadTemplates(kind) {
+  try { TPL = await api('/api/email-templates'); } catch (e) { $('tplWrap').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  if (kind) TPL_KIND = kind;
+  const t = TPL.templates[TPL_KIND], ph = TPL.placeholders[TPL_KIND];
+  $('tplWrap').innerHTML = `
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+      ${Object.entries(TPL.kinds).map(([k, label]) => `<button class="ghost sm ${k === TPL_KIND ? 'go' : ''}" onclick="loadTemplates('${k}')">${esc(label)}${TPL.templates[k].custom ? ' ✎' : ''}</button>`).join('')}
+    </div>
+    <div style="font-size:12.5px;color:var(--muted);line-height:1.7;margin-bottom:6px;">
+      Placeholders: ${Object.entries(ph).map(([p, d]) => `<span class="mono" style="color:var(--text)">{${p}}</span> ${esc(d)}`).join(' · ')}
+      ${t.custom ? '<br><b style="color:var(--text)">✎ Your wording</b> (not the default)' : '<br>This is the default wording.'}</div>
+    <label>Subject</label><input id="tplSubject" value="${esc(t.subject)}">
+    <label>Message</label><textarea id="tplBody" rows="14" style="line-height:1.5;">${esc(t.body)}</textarea>
+    <div id="tplMsg" style="font-size:13px;min-height:18px;margin-top:8px;"></div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;">
+      <button class="primary" onclick="saveTemplate()">Save</button>
+      <button class="ghost" onclick="previewTemplate()">Preview with an example</button>
+      ${t.custom ? '<button class="ghost" onclick="resetTemplate()">Go back to the default</button>' : ''}
+    </div>
+    <pre id="tplPreview" style="display:none;white-space:pre-wrap;background:var(--panel2);border:1px solid var(--border);border-radius:9px;padding:12px;margin-top:12px;font-size:12.5px;"></pre>`;
+}
+async function saveTemplate() {
+  try {
+    await api('/api/email-templates', { method: 'PUT', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ kind: TPL_KIND, subject: $('tplSubject').value, body: $('tplBody').value }) });
+    toast('✅ Template saved', 3000); loadTemplates();
+  } catch (e) { $('tplMsg').style.color = 'var(--red)'; $('tplMsg').textContent = e.message; }
+}
+async function resetTemplate() {
+  if (!confirm('Go back to the default wording for this email?')) return;
+  try {
+    await api('/api/email-templates', { method: 'PUT', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ kind: TPL_KIND, reset: true }) });
+    toast('↺ Default wording restored', 3000); loadTemplates();
+  } catch (e) { toast('⚠ ' + e.message, 5000); }
+}
+async function previewTemplate() {
+  const p = await api('/api/email-templates/preview', { method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ kind: TPL_KIND, subject: $('tplSubject').value, body: $('tplBody').value }) });
+  const box = $('tplPreview');
+  box.style.display = '';
+  box.textContent = p.problem ? '⚠ ' + p.problem : `Subject: ${p.subject}\n\n${p.body}`;
+}
+
+async function loadDigest() {
+  let d;
+  try { d = await api('/api/digest'); } catch (e) { $('digestWrap').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  const s = d.settings;
+  const hours = Array.from({length: 24}, (_, h) => `<option value="${h}" ${h === s.hour ? 'selected' : ''}>${String(h).padStart(2, '0')}:00</option>`).join('');
+  $('digestWrap').innerHTML = `
+    <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:flex-end;">
+      <label style="display:flex;gap:8px;align-items:center;text-transform:none;font-size:13px;color:var(--text);margin:0;">
+        <input type="checkbox" id="dgOn" ${s.enabled ? 'checked' : ''} style="width:auto;"> Send it every day</label>
+      <div><label>At</label><select id="dgHour">${hours}</select></div>
+      <div><label>"Too long at a stage" after</label><input id="dgStale" type="number" min="1" max="365" value="${s.stale_days}" style="width:90px;"> days</div>
+    </div>
+    <label>Send to <span style="text-transform:none;font-weight:400;">(comma-separated; empty = ${esc(d.recipients.join(', ') || 'hr_outbox.to in email_config.json')})</span></label>
+    <input id="dgTo" value="${esc(s.to)}" placeholder="${esc(d.recipients.join(', '))}">
+    <div style="font-size:12.5px;color:var(--muted);margin-top:8px;">Last sent: ${esc(d.last_sent || 'never')}</div>
+    <div style="display:flex;gap:10px;margin-top:12px;flex-wrap:wrap;">
+      <button class="primary" onclick="saveDigest()">Save</button>
+      <button class="ghost" onclick="$('dgPreview').style.display = $('dgPreview').style.display ? '' : 'none'">Show today's digest</button>
+      <button class="ghost" onclick="sendDigest()">Send it now</button>
+    </div>
+    <pre id="dgPreview" style="display:none;white-space:pre-wrap;background:var(--panel2);border:1px solid var(--border);border-radius:9px;padding:12px;margin-top:12px;font-size:12.5px;">${esc('Subject: ' + d.preview.subject + '\n\n' + d.preview.body)}</pre>`;
+}
+async function saveDigest() {
+  try {
+    await api('/api/digest', { method: 'PUT', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ enabled: $('dgOn').checked, hour: +$('dgHour').value, stale_days: +$('dgStale').value, to: $('dgTo').value }) });
+    toast('✅ Digest settings saved', 3000); loadDigest();
+  } catch (e) { toast('⚠ ' + e.message, 5000); }
+}
+async function sendDigest() {
+  if (!confirm("Send today's digest now?")) return;
+  try { const r = await api('/api/digest/send', { method: 'POST' }); toast('✅ Digest sent to ' + r.to.join(', '), 4000); loadDigest(); }
+  catch (e) { toast('⚠ ' + e.message, 6000); }
+}
+
+async function loadAccounts() {
+  let d;
+  try { d = await api('/api/users'); } catch (e) { $('accountsWrap').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  $('accountsWrap').innerHTML = `
+    <table><thead><tr><th>Email</th><th>Name</th><th>Admin</th><th>Added</th><th></th></tr></thead><tbody>
+    ${d.users.map(u => `<tr><td>${esc(u.email)}${u.email === d.you ? ' <span style="color:var(--muted)">(you)</span>' : ''}
+        ${u.invited ? ' <span class="tag hold">invited, no password yet</span>' : ''}</td>
+      <td>${esc(u.name || '—')}</td>
+      <td><input type="checkbox" style="width:auto" ${u.admin ? 'checked' : ''} ${u.email === d.you ? 'disabled title="You can\'t change your own admin rights"' : ''}
+        onchange="setAdmin('${esc(u.email)}', this.checked)"></td>
+      <td style="color:var(--muted)">${esc((u.created || '').slice(0, 10))}${u.added_by ? ' by ' + esc(u.added_by) : ''}</td>
+      <td><div class="acts">
+        <button class="ghost sm" onclick="sendReset('${esc(u.email)}', ${u.invited})">${u.invited ? 'Resend invitation' : 'Send reset link'}</button>
+        ${u.email === d.you ? '' : `<button class="ghost sm stop" onclick="removeUser('${esc(u.email)}')">Remove</button>`}</div></td></tr>`).join('')}
+    </tbody></table>
+    <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border);">
+      <b style="font-size:13px;">Add someone</b>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;">
+        <div style="flex:1;min-width:220px;"><label>Email</label><input id="newEmail" type="email"></div>
+        <div style="flex:1;min-width:160px;"><label>Name</label><input id="newName"></div>
+        <label style="display:flex;gap:6px;align-items:center;text-transform:none;font-size:13px;color:var(--text);margin:0 0 10px;">
+          <input type="checkbox" id="newAdmin" style="width:auto;"> Admin</label>
+      </div>
+      <label style="display:flex;gap:6px;align-items:center;text-transform:none;font-size:13px;color:var(--text);">
+        <input type="radio" name="newHow" value="invite" checked style="width:auto;" onchange="$('newPassRow').style.display='none'"> Email them an invitation to choose their own password (recommended)</label>
+      <label style="display:flex;gap:6px;align-items:center;text-transform:none;font-size:13px;color:var(--text);">
+        <input type="radio" name="newHow" value="password" style="width:auto;" onchange="$('newPassRow').style.display=''"> Set a temporary password now and tell them yourself</label>
+      <div id="newPassRow" style="display:none;"><label>Temporary password</label><input id="newPass" type="password" autocomplete="new-password"></div>
+      <div id="newMsg" style="font-size:13px;min-height:18px;margin-top:8px;color:var(--red);"></div>
+      <button class="primary" onclick="addUser()">Add account</button>
+    </div>`;
+}
+async function addUser() {
+  const how = document.querySelector('input[name="newHow"]:checked').value;
+  const body = { email: $('newEmail').value, name: $('newName').value, admin: $('newAdmin').checked };
+  if (how === 'password') body.password = $('newPass').value;
+  try {
+    const r = await api('/api/users', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
+    toast(r.invited ? `✅ Invitation sent to ${r.user.email}` : `✅ Account added for ${r.user.email}`, 4000);
+    loadAccounts();
+  } catch (e) { $('newMsg').textContent = e.message; }
+}
+async function setAdmin(email, admin) {
+  try { await api('/api/users/' + encodeURIComponent(email), { method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ admin }) }); toast('✅ Saved', 2500); }
+  catch (e) { toast('⚠ ' + e.message, 5000); }
+  loadAccounts();
+}
+async function removeUser(email) {
+  if (!confirm(`Remove the account for ${email}? They are signed out at once.`)) return;
+  try { await api('/api/users/' + encodeURIComponent(email), { method: 'DELETE' }); toast('Account removed', 3000); }
+  catch (e) { toast('⚠ ' + e.message, 5000); }
+  loadAccounts();
+}
+async function sendReset(email, invited) {
+  if (!confirm(invited ? `Email ${email} a new invitation?` : `Email ${email} a link to choose a new password?`)) return;
+  try { await api('/api/users/' + encodeURIComponent(email) + '/send-reset', { method: 'POST' }); toast('✅ Sent to ' + email, 3500); }
+  catch (e) { toast('⚠ ' + e.message, 6000); }
+}
+
+async function loadCleanup() {
+  let d;
+  try { d = await api('/api/cleanup'); } catch (e) { $('cleanupWrap').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  if (!d.questions.length && !d.not_cvs.length) { $('cleanupWrap').innerHTML = '<div class="empty">Nothing to clean up.</div>'; return; }
+  $('cleanupWrap').innerHTML = `
+    ${d.questions.length ? `<b style="font-size:13px;">Old "which role?" questions (${d.questions.length})</b>
+      <div style="font-size:12.5px;color:var(--muted);margin:2px 0 6px;">The agent stops waiting for these replies. Nothing is emailed.</div>
+      ${d.questions.map(q => `<label class="recip"><input type="checkbox" class="cuQ" value="${esc(q.id)}" checked>
+        <b>${esc(q.file)}</b> <span style="color:var(--muted)">${esc(q.email || 'no email')} · asked ${esc((q.asked_at || '').slice(0, 10))} · ${esc(q.reason)}</span></label>`).join('')}` : ''}
+    ${d.not_cvs.length ? `<div style="margin-top:12px;"><b style="font-size:13px;">Files that may not be CVs (${d.not_cvs.length})</b>
+      <div style="font-size:12.5px;color:var(--muted);margin:2px 0 6px;">Ticked: clearly not a CV. Unticked: the agent isn't sure, so you decide.
+        Ticked files go to the trash; restore them from the Activity tab (Undo). A document that reads like a CV won't appear here:
+        delete it from the Upload tab.</div>
+      ${d.not_cvs.map(f => `<label class="recip"><input type="checkbox" class="cuF" value="${esc(f.file)}" ${f.verdict === 'not_cv' ? 'checked' : ''}>
+        <b>${esc(f.file)}</b> <span style="color:var(--muted)">${f.verdict === 'not_cv' ? 'not a CV' : f.verdict === 'unreadable' ? "can't be read" : 'not sure'}
+        · arrived ${esc(f.arrived)} · ${esc(f.reasons.join('; '))}</span></label>`).join('')}</div>` : ''}
+    <button class="primary" style="margin-top:12px;" onclick="applyCleanup()">Clean up the ticked items</button>`;
+}
+async function applyCleanup() {
+  const questions = [...document.querySelectorAll('.cuQ:checked')].map(x => x.value);
+  const files = [...document.querySelectorAll('.cuF:checked')].map(x => x.value);
+  if (!questions.length && !files.length) return;
+  if (!confirm(`Remove ${questions.length} old question(s) and move ${files.length} file(s) to the trash?`)) return;
+  try {
+    const r = await api('/api/cleanup', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ questions, files }) });
+    toast(`✅ Removed ${r.questions_removed} question(s), moved ${r.files_trashed.length} file(s) to the trash`, 5000);
+    loadCleanup();
+    try { RESULTS = (await api('/api/results')).results; renderAll(); } catch (e) {}
+  } catch (e) { toast('⚠ ' + e.message, 6000); }
+}
+
+if (location.hash.startsWith('#reset=')) startReset(decodeURIComponent(location.hash.slice(7)));
+else boot();
 </script>
 </body>
 </html>
