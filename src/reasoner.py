@@ -15,6 +15,9 @@ import re
 import time
 from dataclasses import dataclass, field
 from typing import Optional
+import logging
+
+log = logging.getLogger(__name__)
 
 # --------------------------------------------------------------- shared types
 @dataclass
@@ -285,21 +288,190 @@ def _load_loop_soket_key() -> Optional[str]:
     return None
 
 
+# JSON shapes the AI judge must return. Claude enforces them (structured
+# outputs); GLM gets the short hints and its reply is parsed leniently.
+_VERDICT = {"type": "string", "enum": ["supported", "unsupported", "uncertain"]}
+_STRINGS = {"type": "array", "items": {"type": "string"}}
+JUDGMENT_SCHEMA = {
+    "type": "object", "additionalProperties": False,
+    "required": ["claim", "verdict", "confidence", "evidence", "reasoning"],
+    "properties": {"claim": {"type": "string"}, "verdict": _VERDICT, "confidence": {"type": "number"},
+                   "evidence": _STRINGS, "reasoning": {"type": "string"}},
+}
+BATCH_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["judgments"],
+    "properties": {"judgments": {"type": "array", "items": {
+        "type": "object", "additionalProperties": False,
+        "required": ["skill", "verdict", "confidence", "evidence", "reasoning"],
+        "properties": {"skill": {"type": "string"}, "verdict": _VERDICT,
+                       "confidence": {"type": "number"}, "evidence": _STRINGS,
+                       "reasoning": {"type": "string"}}}}},
+}
+FINDINGS_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["findings"],
+    "properties": {"findings": {"type": "array", "items": {
+        "type": "object", "additionalProperties": False,
+        "required": ["field", "severity", "message", "suggested_delta", "reasoning"],
+        "properties": {"field": {"type": "string"},
+                       "severity": {"type": "string", "enum": ["info", "warn", "error"]},
+                       "message": {"type": "string"}, "suggested_delta": {"type": "number"},
+                       "reasoning": {"type": "string"}}}}},
+}
+REFLECT_SCHEMA = {
+    "type": "object", "additionalProperties": False, "required": ["action", "strategy", "reason"],
+    "properties": {"action": {"type": "string", "enum": ["proceed", "retry", "skip"]},
+                   "strategy": {"type": "string"}, "reason": {"type": "string"}},
+}
+
+# Claude models that accept the server-side refusal fallback
+_CLAUDE_FALLBACK_MODELS = {"claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5",
+                           "claude-fable-5-2", "claude-fable-5-1"}
+
+
+class _Backend:
+    """One LLM provider with its own time budget and circuit breaker."""
+
+    label = "LLM"
+
+    def __init__(self, model: str) -> None:
+        self.model = model
+        self.MAX_TIMEOUT_S = int(os.environ.get("LLM_MAX_TIMEOUT_S", 60))
+        self.TOTAL_BUDGET_S = float(os.environ.get("LLM_TOTAL_BUDGET_S", 120))
+        self.MAX_CONSECUTIVE_FAILURES = 3
+        self.time_spent = 0.0
+        self.failures = 0
+        self.calls_made = 0
+        self.deactivated_reason = ""
+
+    @property
+    def configured(self) -> bool:
+        return False
+
+    def call(self, system: str, prompt: str, schema_hint: str,
+             json_schema: Optional[dict], timeout: int) -> str:
+        """Return the model's text reply. Raises on any failure."""
+        raise NotImplementedError
+
+
+class SoketBackend(_Backend):
+    """GLM on Soket's OpenAI-compatible API (the original provider)."""
+
+    label = "GLM"
+
+    def __init__(self) -> None:
+        import urllib.request  # lazy import; only needed when LLM enabled
+
+        super().__init__(os.environ.get("LLM_MODEL", "GLM-5.3"))
+        self._urllib = urllib.request
+        self.api_key = (os.environ.get("OPENAI_API_KEY") or os.environ.get("LLM_API_KEY")
+                        or _load_loop_soket_key())
+        self.base_url = os.environ.get("LLM_BASE_URL", "https://api.soket.ai/v1")
+        self.label = self.model
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.api_key)
+
+    def call(self, system, prompt, schema_hint, json_schema, timeout):
+        body = json.dumps({
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": f"{prompt}\n\nReturn JSON: {schema_hint}"},
+            ],
+            "temperature": 0.1,
+        }).encode()
+        req = self._urllib.Request(
+            f"{self.base_url}/chat/completions", data=body,
+            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"},
+        )
+        with self._urllib.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode())
+        return data["choices"][0]["message"]["content"]
+
+
+class ClaudeBackend(_Backend):
+    """Claude through Anthropic's official SDK.
+
+    Credentials: ANTHROPIC_API_KEY, or an `ant auth login` profile.
+    Model: CLAUDE_MODEL env → llm.claude_model in config.yaml → claude-opus-5-5.
+    Effort: llm.claude_effort (low by default: these are short judgment calls).
+    """
+
+    def __init__(self, model: str = "", effort: str = "") -> None:
+        super().__init__(os.environ.get("CLAUDE_MODEL") or model or "claude-opus-5-5")
+        self.effort = effort or "low"
+        self.label = "Claude (" + self.model + ")"
+        self.client = None
+        self.setup_error = ""
+        try:
+            import anthropic
+
+            self._anthropic = anthropic
+            self.client = anthropic.Anthropic()
+        except Exception as exc:  # noqa: BLE001 — missing SDK or credentials
+            self.setup_error = f"{type(exc).__name__}: {exc}"
+
+    @property
+    def configured(self) -> bool:
+        return self.client is not None
+
+    def call(self, system, prompt, schema_hint, json_schema, timeout):
+        output_config: dict = {"effort": self.effort}
+        if json_schema:
+            output_config["format"] = {"type": "json_schema", "schema": json_schema}
+            content = prompt
+        else:
+            content = f"{prompt}\n\nReturn JSON only: {schema_hint}"
+        kwargs = dict(model=self.model, max_tokens=16000, system=system,
+                      messages=[{"role": "user", "content": content}],
+                      output_config=output_config)
+        client = self.client.with_options(timeout=float(timeout), max_retries=1)
+        try:
+            if self.model in _CLAUDE_FALLBACK_MODELS:
+                # if Claude's safety checks decline a request, the API retries it
+                # on a suitable model instead of failing the judgment
+                resp = client.beta.messages.create(
+                    betas=["server-side-fallback-2026-07-01"], fallbacks="default", **kwargs)
+            else:
+                resp = client.messages.create(**kwargs)
+        except (self._anthropic.AuthenticationError, self._anthropic.PermissionDeniedError,
+                self._anthropic.NotFoundError) as exc:
+            # no sign-in, a bad key or an unknown model won't fix itself: stop now
+            self.deactivated_reason = f"{type(exc).__name__} (check the sign-in and llm.claude_model)"
+            raise
+        except TypeError as exc:   # the SDK found no credentials at all
+            self.deactivated_reason = "not signed in (run `ant auth login` or set ANTHROPIC_API_KEY)"
+            raise RuntimeError(str(exc)) from exc
+        if resp.stop_reason in ("refusal", "max_tokens"):
+            raise RuntimeError(f"Claude stopped: {resp.stop_reason}")
+        return next((b.text for b in resp.content if b.type == "text"), "")
+
+
+def _llm_settings(cfg: Optional[dict]) -> dict:
+    llm = dict((cfg or {}).get("llm") or {})
+    provider = (os.environ.get("LLM_PROVIDER") or llm.get("provider") or "soket").lower()
+    fallback = (os.environ.get("LLM_FALLBACK") or llm.get("fallback")
+                or ("soket" if provider == "claude" else "none")).lower()
+    return {"provider": provider, "fallback": fallback,
+            "claude_model": str(llm.get("claude_model") or ""),
+            "claude_effort": str(llm.get("claude_effort") or "")}
+
+
 class LLMReasoner:
-    """Optional LLM-backed reasoner — defaults to Soket's GLM-5.3 (Loop's provider).
+    """Optional LLM-backed reasoner with a chain of providers.
 
-    Resolution order:
-      API key : OPENAI_API_KEY / LLM_API_KEY env → Loop's auth.json (soket)
-      Base URL: LLM_BASE_URL env → https://api.soket.ai/v1
-      Model   : LLM_MODEL env → GLM-5.3
-    All judgments come back structured; failures degrade gracefully to the
-    heuristic brain.
+    llm.provider in config.yaml (or LLM_PROVIDER) picks the first provider:
+      soket  — GLM-5.3 on Soket's API (default). Key: OPENAI_API_KEY /
+               LLM_API_KEY → Loop's auth.json. LLM_BASE_URL, LLM_MODEL override.
+      claude — Claude through Anthropic's SDK; GLM is then the fallback.
+    If the provider in use fails or is too slow during a run, the next one
+    takes over; when none is left, the heuristic brain does the rest.
 
-    Robustness rules:
+    Robustness rules (per provider):
       - MAX_TIMEOUT_S caps any single call (a wedged socket can't stall a run)
-      - TOTAL_BUDGET_S caps all LLM work per agent run; when exceeded, the
-        reasoner switches permanently to the heuristic brain
-      - consecutive failures trip a circuit breaker → heuristic fallback
+      - TOTAL_BUDGET_S caps all LLM work per agent run
+      - consecutive failures trip a circuit breaker
     """
 
     SYSTEM_PROMPT = """You are a rigorous resume-screening auditor. You judge claims
@@ -310,101 +482,105 @@ strictly from provided evidence. Rules:
 - be conservative: if evidence is thin, say uncertain with low confidence
 Respond ONLY with valid JSON."""
 
-    def __init__(self, brain: HeuristicBrain) -> None:
+    def __init__(self, brain: HeuristicBrain, cfg: Optional[dict] = None) -> None:
         import hashlib
-        import urllib.request  # lazy import; only needed when LLM enabled
 
         self._hashlib = hashlib
-        self._urllib = urllib.request
         self.brain = brain  # fallback
-        self.api_key = (
-            os.environ.get("OPENAI_API_KEY")
-            or os.environ.get("LLM_API_KEY")
-            or _load_loop_soket_key()
-        )
-        self.base_url = os.environ.get("LLM_BASE_URL", "https://api.soket.ai/v1")
-        self.model = os.environ.get("LLM_MODEL", "GLM-5.3")
-        self.calls_made = 0
+        st = _llm_settings(cfg)
+        order = [st["provider"]] + ([st["fallback"]] if st["fallback"] not in ("none", st["provider"]) else [])
+        self.backends: list[_Backend] = []
+        self.unavailable: list[str] = []
+        for name in order:
+            b: _Backend = (ClaudeBackend(st["claude_model"], st["claude_effort"])
+                           if name == "claude" else SoketBackend())
+            if b.configured:
+                self.backends.append(b)
+            else:
+                why = getattr(b, "setup_error", "") or "no API key"
+                self.unavailable.append(f"{b.label}: {why}")
+                log.warning("LLM provider %s is not available (%s)", b.label, why)
         self.cache_hits = 0
-        self.provider = "soket" if self.api_key and "soket" in self.base_url else "custom"
         self._cache: dict[str, Optional[dict]] = {}
-        # circuit breaker + budget
-        self.MAX_TIMEOUT_S = int(os.environ.get("LLM_MAX_TIMEOUT_S", 60))
-        self.TOTAL_BUDGET_S = float(os.environ.get("LLM_TOTAL_BUDGET_S", 120))
-        self.MAX_CONSECUTIVE_FAILURES = 3
-        self._llm_time_spent = 0.0
-        self._consecutive_failures = 0
-        self._deactivated_reason = ""
 
+    # ---- summary of the chain, read by the agent and its alerts
     @property
     def enabled(self) -> bool:
-        return bool(self.api_key)
+        return bool(self.backends)
 
-    def _cache_key(self, user_prompt: str) -> str:
-        raw = f"{self.model}|{user_prompt}"
+    @property
+    def active(self) -> Optional[_Backend]:
+        return next((b for b in self.backends if not b.deactivated_reason), None)
+
+    @property
+    def model(self) -> str:
+        b = self.active or (self.backends[0] if self.backends else None)
+        return b.model if b else ""
+
+    @property
+    def provider(self) -> str:
+        b = self.active or (self.backends[0] if self.backends else None)
+        return b.label if b else "none"
+
+    @property
+    def calls_made(self) -> int:
+        return sum(b.calls_made for b in self.backends)
+
+    @property
+    def _deactivated_reason(self) -> str:
+        """Why providers stopped during this run ("" when all is well)."""
+        stopped = [f"{b.label}: {b.deactivated_reason}" for b in self.backends if b.deactivated_reason]
+        if not stopped:
+            return ""
+        nxt = self.active
+        return "; ".join(stopped) + (f" (switched to {nxt.label})" if nxt else "")
+
+    def _cache_key(self, model: str, user_prompt: str) -> str:
+        raw = f"{model}|{user_prompt}"
         return self._hashlib.sha256(raw.encode()).hexdigest()[:24]
 
-    def _chat(self, user_prompt: str, schema_hint: str, timeout: int = 45) -> Optional[dict]:
-        if not self.enabled:
-            return None
-        # hard safety cap: no single LLM call may exceed this, whatever the
-        # caller asked for — a wedged connection must never stall the run
-        timeout = min(timeout, self.MAX_TIMEOUT_S)
-        # judgment cache: same resume + same question => same verdict (also
-        # makes repeated runs instant and keeps results reproducible)
-        key = self._cache_key(user_prompt)
-        if key in self._cache:
-            self.cache_hits += 1
-            return self._cache[key]
-
-        # budget exhausted or breaker open → behave as "disabled" so callers
-        # fall back to the heuristic brain instantly
-        if self._deactivated_reason:
-            return None
-        if self._llm_time_spent >= self.TOTAL_BUDGET_S:
-            self._deactivated_reason = f"budget exhausted ({self.TOTAL_BUDGET_S:.0f}s of LLM time)"
-            return None
-
-        body = json.dumps({
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": self.SYSTEM_PROMPT},
-                {"role": "user", "content": f"{user_prompt}\n\nReturn JSON: {schema_hint}"},
-            ],
-            "temperature": 0.1,
-        }).encode()
-        req = self._urllib.Request(
-            f"{self.base_url}/chat/completions",
-            data=body,
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}"},
-        )
-        try:
+    def _chat(self, user_prompt: str, schema_hint: str, timeout: int = 45,
+              json_schema: Optional[dict] = None) -> Optional[dict]:
+        for b in self.backends:
+            if b.deactivated_reason:
+                continue
+            key = self._cache_key(b.model, user_prompt)
+            # judgment cache: same resume + same question => same verdict (also
+            # makes repeated runs instant and keeps results reproducible)
+            if key in self._cache:
+                self.cache_hits += 1
+                return self._cache[key]
+            if b.time_spent >= b.TOTAL_BUDGET_S:
+                b.deactivated_reason = f"budget exhausted ({b.TOTAL_BUDGET_S:.0f}s of LLM time)"
+                continue
+            # hard safety cap: no single call may exceed this, whatever the caller asked
+            t = min(timeout, b.MAX_TIMEOUT_S)
             started = time.time()
-            with self._urllib.urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode())
+            try:
+                text = b.call(self.SYSTEM_PROMPT, user_prompt, schema_hint, json_schema, t)
+            except Exception as exc:  # noqa: BLE001 — degrade on any failure
+                b.time_spent += min(time.time() - started, t)
+                b.failures += 1
+                log.info("%s call failed: %s", b.label, exc)
+                if b.deactivated_reason:
+                    continue            # a fatal error: hand this call to the next provider
+                if b.failures >= b.MAX_CONSECUTIVE_FAILURES:
+                    b.deactivated_reason = (f"circuit breaker: {b.failures} consecutive failures "
+                                            f"(last: {type(exc).__name__})")
+                    continue            # hand this call to the next provider
+                return None
             elapsed = time.time() - started
-            self._llm_time_spent += elapsed
-            if elapsed > timeout * 0.9 and self._llm_time_spent > self.TOTAL_BUDGET_S * 0.5:
+            b.time_spent += elapsed
+            b.calls_made += 1
+            b.failures = 0
+            if elapsed > t * 0.9 and b.time_spent > b.TOTAL_BUDGET_S * 0.5:
                 # consistently slow responses will blow the budget — flag it
-                self._deactivated_reason = (
-                    f"responses too slow (last {elapsed:.0f}s); switching to heuristic"
-                )
-            self.calls_made += 1
-            self._consecutive_failures = 0
-            content = data["choices"][0]["message"]["content"]
-            out = self._extract_json(content)
+                b.deactivated_reason = f"responses too slow (last {elapsed:.0f}s)"
+            out = self._extract_json(text)
             if out is not None:
                 self._cache[key] = out
             return out
-        except Exception as exc:  # noqa: BLE001 — degrade to heuristic on any failure
-            self._llm_time_spent += min(time.time() - started, timeout) if started else 0
-            self._consecutive_failures += 1
-            if self._consecutive_failures >= self.MAX_CONSECUTIVE_FAILURES:
-                self._deactivated_reason = (
-                    f"circuit breaker: {self._consecutive_failures} consecutive failures "
-                    f"(last: {type(exc).__name__})"
-                )
-            return None
+        return None
 
     @staticmethod
     def _extract_json(content: str) -> Optional[dict]:
@@ -432,7 +608,7 @@ Respond ONLY with valid JSON."""
             f"Question: does this resume show evidence that the candidate knows '{skill}'?"
         )
         schema = '{"claim": str, "verdict": "supported|unsupported|uncertain", "confidence": float, "evidence": [str], "reasoning": str}'
-        out = self._chat(prompt, schema)
+        out = self._chat(prompt, schema, json_schema=JUDGMENT_SCHEMA)
         if out and out.get("verdict") in ("supported", "unsupported", "uncertain"):
             return Judgment(
                 claim=out.get("claim", f"knows {skill}"),
@@ -467,7 +643,7 @@ Respond ONLY with valid JSON."""
         # GLM-5.3 needs ~10-15s per skill in a batch; allow generous headroom
         # timeout is capped by MAX_TIMEOUT_S inside _chat; a batch that would
         # legitimately need longer simply falls back to heuristic per-skill
-        out = self._chat(prompt, schema, timeout=180)
+        out = self._chat(prompt, schema, timeout=180, json_schema=BATCH_SCHEMA)
         if out and isinstance(out.get("judgments"), list):
             by_skill: dict[str, Judgment] = {}
             for j in out["judgments"]:
@@ -494,7 +670,7 @@ Respond ONLY with valid JSON."""
             "(leading teams, mentoring, ownership)?"
         )
         schema = '{"claim": str, "verdict": "supported|unsupported|uncertain", "confidence": float, "evidence": [str], "reasoning": str}'
-        out = self._chat(prompt, schema)
+        out = self._chat(prompt, schema, json_schema=JUDGMENT_SCHEMA)
         if out and out.get("verdict") in ("supported", "unsupported", "uncertain"):
             return Judgment(
                 claim=out.get("claim", "has leadership experience"),
@@ -512,7 +688,7 @@ Respond ONLY with valid JSON."""
             "(metrics, percentages, scale numbers tied to outcomes)?"
         )
         schema = '{"claim": str, "verdict": "supported|unsupported|uncertain", "confidence": float, "evidence": [str], "reasoning": str}'
-        out = self._chat(prompt, schema)
+        out = self._chat(prompt, schema, json_schema=JUDGMENT_SCHEMA)
         if out and out.get("verdict") in ("supported", "unsupported", "uncertain"):
             return Judgment(
                 claim=out.get("claim", "demonstrates quantified impact"),
@@ -554,9 +730,9 @@ Respond ONLY with valid JSON."""
         )
         schema = ('{"findings": [{"field": str, "severity": "info|warn|error", '
                   '"message": str, "suggested_delta": float, "reasoning": str}]}')
-        out = self._chat(prompt, schema, timeout=55)
-        if out is None:
-            out = self._chat(prompt, schema, timeout=55)   # one retry (gateway 504s are transient)
+        out = self._chat(prompt, schema, timeout=55, json_schema=FINDINGS_SCHEMA)
+        if out is None:   # one retry (gateway 504s are transient)
+            out = self._chat(prompt, schema, timeout=55, json_schema=FINDINGS_SCHEMA)
         if out and isinstance(out.get("findings"), list):
             return [
                 ReviewFinding(
@@ -628,7 +804,7 @@ Respond ONLY with valid JSON."""
             "the cheapest action that still reaches the goal."
         )
         schema = '{"action": "proceed|retry|skip", "strategy": str_or_empty, "reason": str}'
-        out = self._chat(prompt, schema, timeout=30)
+        out = self._chat(prompt, schema, timeout=30, json_schema=REFLECT_SCHEMA)
         if out and out.get("action") in ("proceed", "retry", "skip"):
             return {
                 "action": out["action"],
@@ -638,10 +814,10 @@ Respond ONLY with valid JSON."""
         return None
 
 
-def get_reasoner() -> LLMReasoner | HeuristicBrain:
-    """Return the best available reasoner (LLM if key set, else heuristic)."""
+def get_reasoner(cfg: Optional[dict] = None) -> LLMReasoner | HeuristicBrain:
+    """Return the best available reasoner (LLM if one is set up, else heuristic)."""
     brain = HeuristicBrain()
-    llm = LLMReasoner(brain)
+    llm = LLMReasoner(brain, cfg)
     if llm.enabled:
         return llm
     return brain

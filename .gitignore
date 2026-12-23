@@ -1,5 +1,6 @@
 # --- secrets: never commit ---
 email_config.json
+users.json
 inbox.yaml
 .env
 
@@ -23,3 +24,4 @@ __pycache__/
 *.pyc
 .DS_Store
 .vscode/
+password_resets.json

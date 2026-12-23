@@ -1,6 +1,7 @@
 """Score a candidate against job requirements and decide shortlist/reject."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -46,6 +47,7 @@ class Evaluation:
     matched_preferred: list[str]
     decision: str                     # "SHORTLIST" | "REJECT"
     reasons: list[str]
+    target_role: str = ""             # role this CV was scored against
 
 
 def evaluate(candidate: Candidate, job: dict, weights: dict, thresholds: dict, hard_rules: dict) -> Evaluation:
@@ -114,7 +116,9 @@ def evaluate(candidate: Candidate, job: dict, weights: dict, thresholds: dict, h
     domain_keywords: list[str] = job.get("domain_keywords", [])
     if domain_keywords:
         text = " " + " ".join(candidate.sections.values()).lower() + " " + candidate.raw_text.lower()
-        hits = sum(1 for kw in domain_keywords if kw.lower() in text)
+        # whole words only: "api" must not count inside "rapid"
+        hits = sum(1 for kw in domain_keywords
+                   if re.search(r"(?<![a-z0-9])" + re.escape(kw.lower()) + r"(?![a-z0-9])", text))
         keyword_score = round(hits / len(domain_keywords) * 100, 1)
     else:
         keyword_score = 0.0
@@ -149,6 +153,9 @@ def evaluate(candidate: Candidate, job: dict, weights: dict, thresholds: dict, h
 
     # ---------------- hard rules ----------------
     failures: list[str] = []
+    missing_must = [s for s in job.get("must_have_skills", []) if s not in cand_skills]
+    if missing_must:
+        failures.append("missing must-have skill(s): " + ", ".join(missing_must))
     if hard_rules.get("require_contact_email", True) and not candidate.email:
         failures.append("no contact email found")
     if hard_rules.get("require_any_education", True) and candidate.max_education_level == 0:
@@ -185,4 +192,5 @@ def evaluate(candidate: Candidate, job: dict, weights: dict, thresholds: dict, h
         matched_preferred=matched_preferred,
         decision=decision,
         reasons=reasons,
+        target_role=str(job.get("title", "")),
     )

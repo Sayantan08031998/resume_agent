@@ -65,29 +65,34 @@ class PendingRoles:
 
 
 # --------------------------------------------------------------- ask email
+def role_question(candidate_name: str, jobs: list[dict], file_ref: str,
+                  custom: Optional[dict] = None, automatic: bool = False) -> dict:
+    """The "which position?" email, from the editable template."""
+    import email_templates as et
+
+    values = {"first_name": et.first_name({"name": candidate_name}),
+              "cv_file": file_ref or "your CV",
+              "open_roles": "\n".join(f"  • {j['title']}" for j in jobs)}
+    return et.render("ask_role", values, custom, automatic=automatic)
+
+
 def send_role_question(candidate_email: str, candidate_name: str,
-                       jobs: list[dict], file_ref: str) -> dict:
-    """Email the candidate: 'which role are you applying for?' + valid names."""
+                       jobs: list[dict], file_ref: str, automatic: bool = True,
+                       custom: Optional[dict] = None) -> dict:
+    """Email the candidate: 'which role are you applying for?' + valid names.
+
+    Sent from the CV inbox, so the reply lands where the agent reads it.
+    """
     cfg = load_email_config()
-    out = cfg["hr_outbox"]          # ask from the same account HR uses
+    out = cfg.get("cv_inbox") or cfg["hr_outbox"]
     _, smtp_host, smtp_port = _provider_for(out["email"])
 
-    lines = "\n".join(f"  • {j['title']}" for j in jobs)
+    mail = role_question(candidate_name, jobs, file_ref, custom, automatic)
     msg = EmailMessage()
-    msg["Subject"] = "Which position are you applying for? — Soket AI Careers"
+    msg["Subject"] = mail["subject"]
     msg["From"] = out["email"]
     msg["To"] = candidate_email
-    msg.set_content(
-        f"Hi {candidate_name or 'there'},\n\n"
-        f"Thank you for sending us your resume{f' ({file_ref})' if file_ref else ''}.\n\n"
-        f"We couldn't tell from your resume which position you're applying for.\n"
-        f"Could you reply to this email with the exact name of the role?\n\n"
-        f"Currently open positions:\n\n{lines}\n\n"
-        f"Please use the exact role name as listed above so we can route your\n"
-        f"application to the right team.\n\n"
-        f"Thanks,\nThe Soket AI Recruiting Team\n"
-        f"(this message was sent automatically)"
-    )
+    msg.set_content(mail["body"])
 
     ctx = ssl.create_default_context()
     try:
@@ -111,6 +116,103 @@ def send_role_question(candidate_email: str, candidate_name: str,
 
 # ------------------------------------------------------------ reply parsing
 _ROLE_WORD = r"[a-z0-9&+\- ]"
+_QUOTE_START = re.compile(
+    r"^(on .{3,200}wrote:?|-{2,} ?original message ?-{2,}|from: .+|sent from my .+|"
+    r"_{5,}|-----+)\s*$", re.I)
+
+
+def strip_quoted(text: str) -> str:
+    """Only what the candidate wrote: drop the quoted copy of our question.
+
+    Our question lists every open role, so reading the quote would match a
+    role the candidate never chose.
+    """
+    out = []
+    for line in (text or "").splitlines():
+        t = line.strip()
+        if t.startswith(">") or _QUOTE_START.match(t):
+            if t.startswith(">"):
+                continue
+            break
+        out.append(line)
+    return "\n".join(out).strip()
+
+
+def _plain_body(msg) -> str:
+    plain, html = "", ""
+    for part in (msg.walk() if msg.is_multipart() else [msg]):
+        ctype = part.get_content_type()
+        if ctype not in ("text/plain", "text/html") or part.get_filename():
+            continue
+        try:
+            text = part.get_payload(decode=True).decode(part.get_content_charset() or "utf-8",
+                                                         errors="replace")
+        except Exception:  # noqa: BLE001
+            continue
+        if ctype == "text/plain":
+            plain += text
+        else:
+            html += text
+    if plain:
+        return plain
+    # html-only reply: drop quoted blocks, then tags
+    html = re.sub(r"(?is)<blockquote.*", "", html)
+    html = re.sub(r'(?is)<div class="gmail_quote.*', "", html)
+    html = re.sub(r"(?is)<(br|/p|/div)[^>]*>", "\n", html)
+    return re.sub(r"<[^>]+>", " ", html)
+
+
+def find_role_reply(candidate_email: str, since_ts: float = 0.0) -> Optional[dict]:
+    """The candidate's latest reply to the role question, or None.
+
+    Looks in the CV inbox for mail from them since we asked, without marking
+    anything read. Returns {subject, body, message_id} with quotes removed.
+    """
+    import imaplib
+    from email import policy
+    from email.parser import BytesParser
+    from email.utils import parsedate_to_datetime
+    from email_bridge import _decode_hdr
+
+    addr = (candidate_email or "").strip()
+    if not re.fullmatch(r"[^@\s\"()]+@[^@\s\"()]+", addr):
+        return None
+    cfg = load_email_config()
+    box = cfg["cv_inbox"]
+    imap_host, _, _ = _provider_for(box["email"])
+    since = since_ts or (time.time() - 14 * 86400)
+    mail = imaplib.IMAP4_SSL(imap_host)
+    try:
+        mail.login(box["email"], box["password"])
+        mail.select("INBOX", readonly=True)
+        day = time.strftime("%d-%b-%Y", time.gmtime(since - 86400))
+        _, data = mail.uid("search", None, f'(FROM "{addr}" SINCE {day})')
+        best = None
+        for uid in (data[0] or b"").split()[-10:]:
+            _, md = mail.uid("fetch", uid, "(BODY.PEEK[])")
+            raw = next((x[1] for x in md or [] if isinstance(x, tuple)), None)
+            if not raw:
+                continue
+            msg = BytesParser(policy=policy.default).parsebytes(raw)
+            subj = _decode_hdr(msg.get("subject", ""))
+            if "which position" not in subj.lower():
+                continue
+            try:
+                sent_at = parsedate_to_datetime(msg.get("date")).timestamp()
+            except Exception:  # noqa: BLE001
+                sent_at = 0.0
+            if sent_at and sent_at < since:
+                continue        # an answer to an earlier question
+            body = strip_quoted(_plain_body(msg))
+            if body and (best is None or sent_at >= best["at"]):
+                best = {"subject": subj, "body": body[:3000], "at": sent_at,
+                        "message_id": str(msg.get("message-id", uid.decode()))}
+        return best
+    finally:
+        try:
+            mail.logout()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def parse_role_from_reply(reply_text: str, jobs: list[dict]) -> dict:
@@ -118,7 +220,7 @@ def parse_role_from_reply(reply_text: str, jobs: list[dict]) -> dict:
 
     Returns {status: matched|no_match|empty, slug?, title?, evidence}
     """
-    text = (reply_text or "").strip()
+    text = strip_quoted(reply_text)
     if not text:
         return {"status": "empty"}
 

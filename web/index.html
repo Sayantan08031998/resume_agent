@@ -59,6 +59,17 @@
   .tag { padding: 2px 9px; border-radius: 999px; font-size: 11px; font-weight: 700; }
   .tag.ok { background: rgba(52,211,153,.14); color: var(--green); }
   .tag.no { background: rgba(248,113,113,.13); color: var(--red); }
+  .tag.hold { background: rgba(251,191,36,.15); color: var(--amber); }
+  .tag.draft { background: var(--panel2); color: var(--muted); border: 1px solid var(--border); font-weight: 600; }
+  .flag { color: var(--amber); font-weight: 700; }
+  button.sm { padding: 4px 10px; font-size: 12px; border-radius: 8px; white-space: nowrap; }
+  button.sm.go { border-color: rgba(52,211,153,.5); color: var(--green); }
+  button.sm.stop { border-color: rgba(248,113,113,.5); color: var(--red); }
+  button.sm:disabled { opacity: .45; cursor: not-allowed; }
+  .tag.mail { background: rgba(96,165,250,.13); color: #93c5fd; font-weight: 600; }
+  .acts { display: flex; gap: 6px; }
+  .notice { background: rgba(251,191,36,.08); border: 1px solid rgba(251,191,36,.35); border-radius: 10px; padding: 10px 14px; font-size: 13px; margin: 10px 0; }
+  .notice b { color: var(--amber); }
 
   /* dropzone */
   .drop { border: 2px dashed var(--border); border-radius: 14px; padding: 42px 20px; text-align: center; color: var(--muted); transition: all .18s; cursor: pointer; }
@@ -99,26 +110,79 @@
   .empty { text-align: center; color: var(--muted); padding: 46px 0; font-size: 14px; }
   .mono { font-family: 'SF Mono', ui-monospace, Menlo, monospace; font-size: 12.5px; }
   .report-body { background: var(--panel2); border: 1px solid var(--border); border-radius: 10px; padding: 20px; white-space: pre-wrap; font-size: 12.5px; line-height: 1.65; max-height: 65vh; overflow-y: auto; }
+  /* sign-in */
+  #loginScreen { position: fixed; inset: 0; background: var(--bg); z-index: 200; display: none; align-items: center; justify-content: center; }
+  #loginScreen.show { display: flex; }
+  #loginScreen form { background: var(--panel); border: 1px solid var(--border); border-radius: 16px; padding: 30px 32px; width: 380px; }
+  #loginScreen h2 { font-size: 20px; margin-bottom: 4px; }
+  .userbox { display: flex; align-items: center; gap: 12px; font-size: 13px; color: var(--muted); }
+  /* alerts */
+  .alert { display: flex; gap: 12px; align-items: flex-start; padding: 10px 0; border-top: 1px solid var(--border); font-size: 13px; }
+  .alert:first-of-type { border-top: 0; }
+  .alert .src { font-weight: 700; text-transform: uppercase; font-size: 11px; color: var(--red); min-width: 64px; padding-top: 2px; }
+  .alert.warn .src { color: var(--amber); }
+  .toolbar { display: flex; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; align-items: center; }
+  select.stage { padding: 4px 8px; font-size: 12px; width: auto; }
+  .recip { display: flex; gap: 10px; align-items: center; font-size: 13px; padding: 4px 0; margin: 0; text-transform: none; letter-spacing: normal; font-weight: 400; color: var(--text); }
+  .recip input { width: auto; }
 </style>
 </head>
 <body>
 
+<div id="loginScreen">
+  <form id="signInForm" onsubmit="event.preventDefault(); signIn();">
+    <h2>Sign in</h2>
+    <div class="sub" style="color:var(--muted);font-size:13px;margin-bottom:14px;">Resume Analysis Agent</div>
+    <label>Email</label><input id="loginEmail" type="email" autocomplete="username" required>
+    <label>Password</label><input id="loginPass" type="password" autocomplete="current-password" required>
+    <div id="loginErr" style="color:var(--red);font-size:13px;min-height:20px;margin-top:10px;"></div>
+    <div id="loginOk" style="color:var(--green);font-size:13px;"></div>
+    <button class="primary" style="width:100%;margin-top:6px;">Sign in</button>
+    <div style="margin-top:12px;font-size:13px;"><a href="#" style="color:var(--accent)" onclick="event.preventDefault(); showLoginForm('forgotForm')">Forgot password?</a></div>
+    <div style="color:var(--muted);font-size:12px;margin-top:14px;line-height:1.5;">No account? Ask whoever runs the server to add you with
+      <span class="mono">agent.py user add</span>.</div>
+  </form>
+  <form id="forgotForm" style="display:none" onsubmit="event.preventDefault(); forgotPassword();">
+    <h2>Forgot password</h2>
+    <div class="sub" style="color:var(--muted);font-size:13px;margin-bottom:14px;">We'll email you a link to choose a new password.</div>
+    <label>Email</label><input id="forgotEmail" type="email" autocomplete="username" required>
+    <div id="forgotMsg" style="font-size:13px;min-height:20px;margin-top:10px;line-height:1.5;"></div>
+    <button class="primary" id="forgotBtn" style="width:100%;margin-top:6px;">Email me a reset link</button>
+    <div style="margin-top:12px;font-size:13px;"><a href="#" style="color:var(--accent)" onclick="event.preventDefault(); showLoginForm('signInForm')">Back to sign in</a></div>
+  </form>
+  <form id="resetForm" style="display:none" onsubmit="event.preventDefault(); resetPassword();">
+    <h2>Choose a new password</h2>
+    <div class="sub" id="resetFor" style="color:var(--muted);font-size:13px;margin-bottom:14px;"></div>
+    <label>New password</label><input id="resetPass" type="password" autocomplete="new-password" required minlength="10">
+    <label>Type it again</label><input id="resetPass2" type="password" autocomplete="new-password" required>
+    <div style="color:var(--muted);font-size:12px;margin-top:8px;">At least 10 characters, with letters and numbers or symbols.</div>
+    <div id="resetErr" style="color:var(--red);font-size:13px;min-height:20px;margin-top:10px;"></div>
+    <button class="primary" id="resetBtn" style="width:100%;margin-top:6px;">Save new password</button>
+    <div style="margin-top:12px;font-size:13px;"><a href="#" style="color:var(--accent)" onclick="event.preventDefault(); showLoginForm('signInForm')">Back to sign in</a></div>
+  </form>
+</div>
+
 <header>
   <div class="logo"><span class="dot"></span> Resume Analysis Agent <small id="ver"></small></div>
-  <button class="primary" id="analyzeBtn" onclick="runAnalysis()">⚡ Run Analysis</button>
+  <div class="userbox">
+    <span id="userEmail"></span>
+    <button class="ghost sm" id="signOutBtn" onclick="signOut()" style="display:none;">Sign out</button>
+    <button class="primary" id="analyzeBtn" onclick="runAnalysis()">⚡ Run Analysis</button>
+  </div>
 </header>
 
 <main>
-  <!-- JOB POSTING GATE BANNER -->
-  <div class="card" id="jobGate" style="display:none; border-color:var(--amber);">
-    <h3 style="color:var(--amber);">⚠ Job posting needs attention</h3>
-    <div id="jobGateMsg" style="margin-bottom:12px;font-size:13.5px;"></div>
-    <div style="display:flex;gap:10px;flex-wrap:wrap;">
-      <select id="jobPicker" style="max-width:420px;"></select>
-      <button class="primary" onclick="resolveJob()">🔗 Use this posting</button>
-      <input id="jobUrlInput" placeholder="…or paste a careers-page URL" style="max-width:340px;">
-      <button class="ghost" onclick="resolveJob(true)">Use pasted URL</button>
-    </div>
+  <!-- ALERTS: problems that need someone to look (inbox, AI judge, email, bounces) -->
+  <div class="card" id="alertsBanner" style="display:none; border-color:var(--red);">
+    <h3 style="color:var(--red);">⚠ <span id="alertsTitle">Problems</span>
+      <span class="hint"><button class="ghost sm" onclick="checkBounces()">Check for bounced emails</button></span></h3>
+    <div id="alertsList"></div>
+  </div>
+
+  <!-- ROLES BANNER: rubric issues worth HR's attention (never blocks a run) -->
+  <div class="card" id="rolesBanner" style="display:none; border-color:var(--amber);">
+    <h3 style="color:var(--amber);">⚠ Role rubrics need attention</h3>
+    <ul id="rolesBannerList" style="font-size:13.5px;line-height:1.8;padding-left:18px;"></ul>
   </div>
 
   <!-- STATS -->
@@ -126,7 +190,8 @@
     <div class="stat"><div class="num" id="stTotal">—</div><div class="lbl">Resumes</div></div>
     <div class="stat green"><div class="num" id="stShort">—</div><div class="lbl">Shortlisted</div></div>
     <div class="stat red"><div class="num" id="stRej">—</div><div class="lbl">Rejected</div></div>
-    <div class="stat amber"><div class="num" id="stAvg">—</div><div class="lbl">Avg Score</div></div>
+    <div class="stat amber"><div class="num" id="stHold">—</div><div class="lbl">On hold</div></div>
+    <div class="stat"><div class="num" id="stAvg">—</div><div class="lbl">Avg Score</div></div>
     <div class="stat"><div class="num" id="stCutoff">—</div><div class="lbl">Cutoff</div></div>
   </div>
 
@@ -134,20 +199,37 @@
   <div class="tabs">
     <div class="tab active" data-tab="results">📊 Results</div>
     <div class="tab" data-tab="upload">📁 Upload</div>
-    <div class="tab" data-tab="job">🎯 Job Requirements</div>
+    <div class="tab" data-tab="job" id="jobTab">🎯 Role rubrics</div>
     <div class="tab" data-tab="agent">🧠 Agent Trajectory</div>
     <div class="tab" data-tab="report">📄 Report</div>
+    <div class="tab" data-tab="activity">🕘 Activity</div>
+    <div class="tab" data-tab="settings">⚙ Settings</div>
   </div>
 
   <!-- RESULTS -->
   <section class="panel active" id="panel-results">
     <div class="card">
       <h3>Ranked candidates <span class="hint">click a row for the full scorecard</span></h3>
-      <div style="display:flex;gap:10px;margin-bottom:14px;flex-wrap:wrap;">
-        <input id="search" placeholder="Search name / skill / email…" style="max-width:300px;" oninput="renderTable()">
-        <select id="filterDec" style="max-width:170px;" onchange="renderTable()">
+      <div class="toolbar">
+        <input id="search" placeholder="Search name / skill / email…" style="max-width:260px;" oninput="renderAll()">
+        <select id="filterRole" style="max-width:320px;" onchange="renderAll()">
+          <option value="">All roles</option>
+        </select>
+        <select id="filterDec" style="max-width:170px;" onchange="renderAll()">
           <option value="">All decisions</option><option>SHORTLIST</option><option>REJECT</option><option>ON_HOLD</option><option>ERROR</option>
         </select>
+        <label style="display:flex;align-items:center;gap:6px;margin:0;text-transform:none;font-weight:500;font-size:13px;">
+          <input type="checkbox" id="filterReview" style="width:auto;" onchange="renderAll()"> Needs HR review only</label>
+      </div>
+      <div class="toolbar">
+        <select id="filterStage" style="max-width:170px;" onchange="renderAll()"><option value="">All stages</option></select>
+        <input id="filterSkill" list="skillList" placeholder="Has skill…" style="max-width:190px;" oninput="renderAll()">
+        <input id="filterExp" type="number" min="0" step="1" placeholder="Min years" style="max-width:110px;" oninput="renderAll()">
+        <input id="filterScore" type="number" min="0" max="100" step="1" placeholder="Min score" style="max-width:110px;" oninput="renderAll()">
+        <span style="flex:1"></span>
+        <button class="ghost sm" onclick="openBulk()">✉ Email in bulk…</button>
+        <button class="ghost sm" onclick="exportRows('csv')">⬇ CSV</button>
+        <button class="ghost sm" onclick="exportRows('xlsx')">⬇ Excel</button>
       </div>
       <div id="tableWrap"><div class="empty">No analysis yet — upload resumes and hit <b>Run Analysis</b>.</div></div>
     </div>
@@ -155,8 +237,26 @@
 
   <!-- UPLOAD -->
   <section class="panel" id="panel-upload">
+    <div class="card" id="inboxCard" style="display:none;">
+      <h3>CVs from the email inbox <span class="hint">newsletters, invoices and other mail are left out</span></h3>
+      <div style="display:flex;gap:10px;margin-bottom:10px;">
+        <select id="inboxFilter" style="max-width:240px;" onchange="loadInbox()">
+          <option value="review">Held for you to check</option>
+          <option value="saved">Screened</option><option value="">Both</option>
+        </select>
+      </div>
+      <div id="inboxWrap"></div>
+    </div>
     <div class="card">
-      <h3>Upload resumes</h3>
+      <h3>Upload resumes <span class="hint">screened automatically after upload</span></h3>
+      <div id="uploadRoleRow" style="display:none;margin-bottom:14px;max-width:520px;">
+        <label>These CVs are for</label>
+        <select id="uploadRole">
+          <option value="">Detect the role from each CV</option>
+        </select>
+        <small style="color:var(--muted);display:block;margin-top:6px;">Manual uploads have no email subject, so pick the
+          role when you know it. CVs whose role can't be detected are put on hold for you to assign.</small>
+      </div>
       <div class="drop" id="drop">
         <div class="big">📄</div>
         <div><b>Drag &amp; drop</b> resumes here or click to browse<br>
@@ -170,7 +270,14 @@
   <!-- JOB CONFIG -->
   <section class="panel" id="panel-job">
     <div class="card">
-      <h3>Job requirements <span class="hint">changes are saved to config.yaml and used on the next run</span></h3>
+      <h3 id="editorHeading">Role rubrics <span class="hint">saved to roles.yaml and used on the next run</span></h3>
+      <div id="roleRow" class="grid3">
+        <div style="grid-column: span 2;"><label>Role</label><select id="rolePick" onchange="loadEditor(this.value)"></select></div>
+        <div><label>Status</label>
+          <select id="cfgStatus"><option value="draft">Draft (not yet checked by HR)</option><option value="approved">Approved</option><option value="closed">Closed (stop matching CVs)</option></select>
+        </div>
+      </div>
+      <div id="roleNotes" class="notice" style="display:none;"></div>
       <div class="grid3">
         <div><label>Job title</label><input id="cfgTitle"></div>
         <div><label>Seniority</label>
@@ -185,6 +292,11 @@
         <div><label>Preferred years</label><input id="cfgPrefYrs" type="number" min="0" step="1"></div>
         <div><label>Shortlist cutoff score</label><input id="cfgCutoff" type="number" min="0" max="100" step="1"></div>
       </div>
+      <div class="roleOnly">
+        <label>Must-have skills <span style="text-transform:none;font-weight:400;">(missing any one is an automatic reject)</span></label>
+        <input id="mustSkillInput" list="skillList" placeholder="Type a skill and press Enter…">
+        <div class="chips" id="mustChips"></div>
+      </div>
       <label>Required skills <span style="text-transform:none;font-weight:400;">(drive 80% of the skills score)</span></label>
       <input id="reqSkillInput" list="skillList" placeholder="Type a skill and press Enter…">
       <div class="chips" id="reqChips"></div>
@@ -194,10 +306,22 @@
       <label>Domain keywords</label>
       <input id="kwInput" placeholder="e.g. microservices — press Enter…">
       <div class="chips" id="kwChips"></div>
+      <div class="roleOnly">
+        <label>Fields of study</label>
+        <input id="fieldInput" placeholder="e.g. computer science — press Enter…">
+        <div class="chips" id="fieldChips"></div>
+        <label>Role signals <span style="text-transform:none;font-weight:400;">(phrases in a CV, file name or email subject that mean "applying for this role")</span></label>
+        <input id="sigInput" placeholder="e.g. kernel engineer — press Enter…">
+        <div class="chips" id="sigChips"></div>
+        <label>Interview booking link <span style="text-transform:none;font-weight:400;">(optional; added to next-stage emails for this role)</span></label>
+        <input id="cfgBooking" placeholder="https://calendly.com/…">
+        <label>Notes for HR</label>
+        <input id="cfgNotes">
+      </div>
       <datalist id="skillList"></datalist>
       <div style="margin-top:22px;display:flex;gap:10px;">
-        <button class="primary" onclick="saveJob()">💾 Save Requirements</button>
-        <button class="ghost" onclick="loadConfig()">↺ Reload</button>
+        <button class="primary" onclick="saveJob()">💾 Save</button>
+        <button class="ghost" onclick="loadEditor(EDIT_TARGET)">↺ Reload</button>
       </div>
     </div>
   </section>
@@ -226,6 +350,35 @@
       <button class="ghost" onclick="openVisualReport()">📈 Open visual report</button>
     </div>
   </section>
+  <!-- ACTIVITY -->
+  <section class="panel" id="panel-activity">
+    <div class="card">
+      <h3>Activity <span class="hint">who did what, and when. Emails can't be undone</span></h3>
+      <div id="auditWrap"><div class="empty">Nothing yet.</div></div>
+    </div>
+    <div class="card">
+      <h3>Data retention <span class="hint">old CVs and everything kept about them</span></h3>
+      <div id="retentionWrap"><div class="empty">Loading…</div></div>
+    </div>
+  </section>
+  <section class="panel" id="panel-settings">
+    <div class="card">
+      <h3>Email templates <span class="hint">the wording candidates receive. You can still edit each email before sending it</span></h3>
+      <div id="tplWrap"><div class="empty">Loading…</div></div>
+    </div>
+    <div class="card">
+      <h3>Daily digest <span class="hint">one email a day to HR with what needs attention</span></h3>
+      <div id="digestWrap"><div class="empty">Loading…</div></div>
+    </div>
+    <div class="card" id="accountsCard" style="display:none">
+      <h3>Accounts <span class="hint">who can sign in. Only admins see this</span></h3>
+      <div id="accountsWrap"><div class="empty">Loading…</div></div>
+    </div>
+    <div class="card">
+      <h3>Clean up <span class="hint">old "which role?" questions and files that aren't CVs</span></h3>
+      <div id="cleanupWrap"><div class="empty">Loading…</div></div>
+    </div>
+  </section>
 </main>
 
 <!-- MODAL -->
@@ -237,9 +390,14 @@
 <script>
 // ------------------------------------------------------------- state
 let RESULTS = [];
+let IS_ADMIN = false, ME = '';
 let CATALOG = [];
 let cfg = null;
+let ROLES = [];            // role rubrics from roles.yaml
+let MODE = 'single_job';   // 'multi_role' when roles.yaml has open roles
+let EDIT_TARGET = '';      // role slug being edited, or '__config__' (single-job mode)
 let sortKey = 'score', sortDir = -1;
+const scoreOf = r => r.adjusted_score ?? r.score;
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -255,99 +413,234 @@ document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
   document.querySelectorAll('.panel').forEach(x => x.classList.remove('active'));
   t.classList.add('active'); $('panel-' + t.dataset.tab).classList.add('active');
   if (t.dataset.tab === 'report') loadReport();
-  if (t.dataset.tab === 'upload') refreshFiles();
+  if (t.dataset.tab === 'upload') { refreshFiles(); loadInbox(); }
   if (t.dataset.tab === 'agent') loadTrajectory();
+  if (t.dataset.tab === 'activity') loadActivity();
+  if (t.dataset.tab === 'settings') loadSettings();
 });
 
 // ------------------------------------------------------------- api
 async function api(path, opts = {}) {
   const res = await fetch(path, opts);
+  if (res.status === 401 && path !== '/api/login') { showLogin(); throw new Error('please sign in'); }
   if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || res.statusText);
   return res.json();
 }
 
+// ------------------------------------------------------------- sign-in
+function showLogin() { if (!RESET_TOKEN && $('resetForm').style.display === 'none') showLoginForm('signInForm'); }
+async function signIn() {
+  $('loginErr').textContent = ''; $('loginOk').textContent = '';
+  try {
+    await api('/api/login', { method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ email: $('loginEmail').value, password: $('loginPass').value }) });
+    $('loginPass').value = '';
+    $('loginScreen').classList.remove('show');
+    boot();
+  } catch (e) { $('loginErr').textContent = e.message; }
+}
+function showLoginForm(id) {
+  for (const f of ['signInForm', 'forgotForm', 'resetForm']) $(f).style.display = f === id ? '' : 'none';
+  $('loginScreen').classList.add('show');
+  const first = { signInForm: 'loginEmail', forgotForm: 'forgotEmail', resetForm: 'resetPass' }[id];
+  setTimeout(() => $(first).focus(), 50);
+}
+async function forgotPassword() {
+  const btn = $('forgotBtn');
+  btn.disabled = true;
+  try {
+    const out = await api('/api/password/forgot', { method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ email: $('forgotEmail').value }) });
+    $('forgotMsg').style.color = 'var(--text)';
+    $('forgotMsg').textContent = out.message;
+  } catch (e) {
+    $('forgotMsg').style.color = 'var(--red)';
+    $('forgotMsg').textContent = e.message;
+  }
+  btn.disabled = false;
+}
+let RESET_TOKEN = '';
+async function startReset(token) {
+  RESET_TOKEN = token;
+  history.replaceState(null, '', location.pathname);   // keep the link out of the history
+  showLoginForm('resetForm');
+  try {
+    const out = await api('/api/password/reset/check', { method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ token }) });
+    $('resetFor').textContent = 'For ' + out.email;
+  } catch (e) {
+    $('resetErr').textContent = e.message;
+    $('resetBtn').disabled = true;
+  }
+}
+async function resetPassword() {
+  $('resetErr').textContent = '';
+  if ($('resetPass').value !== $('resetPass2').value) { $('resetErr').textContent = "the two passwords don't match"; return; }
+  try {
+    const out = await api('/api/password/reset', { method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ token: RESET_TOKEN, password: $('resetPass').value }) });
+    RESET_TOKEN = '';
+    $('resetPass').value = $('resetPass2').value = '';
+    $('loginEmail').value = out.email;
+    showLoginForm('signInForm');
+    $('loginOk').textContent = 'Password changed. Sign in with the new one.';
+    setTimeout(() => $('loginPass').focus(), 60);
+  } catch (e) { $('resetErr').textContent = e.message; }
+}
+async function signOut() {
+  await fetch('/api/logout', { method: 'POST' });
+  location.reload();
+}
+
+const STAGES = { screening: 'Screening', interview: 'Interview', offer: 'Offer', hired: 'Hired', rejected: 'Rejected', withdrawn: 'Withdrawn' };
 async function boot() {
+  let who;
+  try { who = await api('/api/me'); } catch (e) { return; }   // shows the sign-in screen
+  $('userEmail').textContent = who.login_required ? who.email : 'sign-in off (this computer only)';
+  IS_ADMIN = !who.login_required || !!who.admin;
+  ME = who.email;
+  $('signOutBtn').style.display = who.login_required ? '' : 'none';
+  if ($('filterStage').options.length === 1)
+    $('filterStage').innerHTML += Object.entries(STAGES).map(([k, v]) => `<option value="${k}">${v}</option>`).join('');
+  loadAlerts();
   try {
     const [health, skills] = await Promise.all([api('/api/health'), api('/api/skills')]);
     $('ver').textContent = 'v' + health.version;
     CATALOG = Object.values(skills.categories).flat().sort();
     $('skillList').innerHTML = CATALOG.map(s => `<option value="${esc(s)}">`).join('');
-    await loadConfig();
+    cfg = await api('/api/config');
+    await loadRoles();
     await refreshFiles();
-    await checkJobGate();
     const r = await api('/api/results').catch(() => null);
     if (r && r.results && r.results.length) { RESULTS = r.results; renderAll(); }
   } catch (e) { toast('⚠ ' + e.message); }
 }
 
-// ------------------------------------------------------------- job gate
-async function checkJobGate() {
-  let j;
-  try { j = await api('/api/jobs'); } catch (e) { $('jobGate').style.display = 'none'; return; }
-  const v = j.validation;
-  if (v.status === 'ok') { $('jobGate').style.display = 'none'; return; }
+// ------------------------------------------------------------- roles
+const defaultCutoff = () => cfg?.thresholds?.shortlist_score ?? 60;
+const roleBySlug = slug => ROLES.find(r => r.slug === slug);
+const roleCutoff = role => role?.thresholds?.shortlist_score ?? defaultCutoff();
 
-  $('jobGate').style.display = '';
-  if (v.status === 'missing') {
-    $('jobGateMsg').innerHTML =
-      'No job posting is configured. <b>Send the job posting from the careers page</b> — ' +
-      'pick one below or paste its URL.';
+async function loadRoles() {
+  let data;
+  try { data = await api('/api/roles'); } catch (e) { data = { mode: 'single_job', roles: [] }; }
+  ROLES = data.roles || [];
+  MODE = data.mode;
+  const open = ROLES.filter(r => r.status !== 'closed');
+
+  // results filter + editor picker
+  const keep = $('filterRole').value;
+  $('filterRole').innerHTML = '<option value="">All roles</option>' +
+    open.map(r => `<option value="${esc(r.slug)}">${esc(r.title)}</option>`).join('');
+  $('filterRole').value = keep;
+  $('filterRole').style.display = MODE === 'multi_role' ? '' : 'none';
+  const keepUp = $('uploadRole').value;
+  $('uploadRole').innerHTML = '<option value="">Detect the role from each CV</option>' +
+    open.map(r => `<option value="${esc(r.slug)}">${esc(r.title)}</option>`).join('');
+  $('uploadRole').value = keepUp;
+  $('uploadRoleRow').style.display = MODE === 'multi_role' ? '' : 'none';
+  $('rolePick').innerHTML = ROLES.map(r =>
+    `<option value="${esc(r.slug)}">${esc(r.title)}${r.status === 'approved' ? '' : ' — ' + r.status}</option>`).join('');
+  $('jobTab').textContent = MODE === 'multi_role' ? '🎯 Role rubrics' : '🎯 Job requirements';
+  await loadEditor(MODE === 'multi_role' ? (roleBySlug(EDIT_TARGET) ? EDIT_TARGET : ROLES[0].slug) : '__config__');
+
+  // banner: things HR should look at (never blocks a run)
+  const items = [];
+  const drafts = open.filter(r => r.status === 'draft');
+  if (drafts.length) items.push(`<b>${drafts.length} of ${open.length}</b> role rubrics are still drafts. ` +
+    'CVs are scored with them, but check and approve each one in the <b>Role rubrics</b> tab.');
+  ROLES.filter(r => r.unknown_skills?.length).forEach(r =>
+    items.push(`<b>${esc(r.title)}</b> uses skills the matcher doesn't know: ${esc(r.unknown_skills.join(', '))}.`));
+  const c = data.careers;
+  if (c?.missing_rubric?.length) items.push('Open on the careers page but with no rubric, so CVs for them are held: ' +
+    c.missing_rubric.map(j => `<b>${esc(j.title)}</b> (${esc(j.slug)})`).join(', ') + '.');
+  if (c?.not_on_site?.length) items.push('No longer on the careers page; set to <b>closed</b> if filled: ' +
+    c.not_on_site.map(s => `<b>${esc(roleBySlug(s)?.title || s)}</b>`).join(', ') + '.');
+  $('rolesBannerList').innerHTML = items.map(t => `<li>${t}</li>`).join('');
+  $('rolesBanner').style.display = items.length ? '' : 'none';
+}
+
+async function loadEditor(target) {
+  EDIT_TARGET = target;
+  const isRole = target !== '__config__';
+  document.querySelectorAll('.roleOnly').forEach(el => el.style.display = isRole ? '' : 'none');
+  $('roleRow').style.display = isRole ? '' : 'none';
+  $('editorHeading').innerHTML = isRole
+    ? 'Role rubrics <span class="hint">saved to roles.yaml and used on the next run</span>'
+    : 'Job requirements <span class="hint">saved to config.yaml; add roles to roles.yaml to screen several roles</span>';
+  let job, cutoff;
+  if (isRole) {
+    job = await api('/api/roles/' + encodeURIComponent(target));
+    $('rolePick').value = target;
+    $('cfgStatus').value = job.status;
+    cutoff = roleCutoff(job);
+    $('cfgNotes').value = job.notes || '';
+    $('cfgBooking').value = job.booking_url || '';
+    $('roleNotes').style.display = job.status === 'draft' ? '' : 'none';
+    $('roleNotes').innerHTML = '<b>Draft:</b> written from the posting and not yet checked by HR. ' +
+      (job.url ? `<a href="${esc(job.url)}" target="_blank" style="color:var(--accent)">Open the posting</a>. ` : '') +
+      'Set the status to Approved once it is right.';
+    renderChips('mustChips', job.must_have_skills || [], 'req');
+    renderChips('fieldChips', job.fields_of_study || [], '');
+    renderChips('sigChips', job.signals || [], '');
   } else {
-    $('jobGateMsg').innerHTML =
-      `The configured job <b>“${esc(v.configured)}”</b> does not match any opening on the careers page. ` +
-      '<b>Send the name matching the job portal</b> — choose from the live openings below.';
+    cfg = await api('/api/config');
+    job = cfg.job; cutoff = defaultCutoff();
   }
-  const list = v.available || [];
-  $('jobPicker').innerHTML = list.map(o =>
-    `<option value="${esc(o.slug)}">${esc(o.title)} (${esc(o.slug)})</option>`).join('');
-}
-
-async function resolveJob(useUrl = false) {
-  const choice = useUrl ? $('jobUrlInput').value.trim() : $('jobPicker').value;
-  if (!choice) { toast('Pick a job or paste a URL first'); return; }
-  try {
-    const r = await api('/api/jobs/resolve', {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ choice }),
-    });
-    toast(`✅ Rubric synced to “${r.title}”`);
-    $('jobGate').style.display = 'none';
-    await loadConfig();
-  } catch (e) { toast('⚠ ' + e.message, 4000); }
-}
-
-async function loadConfig() {
-  cfg = await api('/api/config');
-  $('cfgTitle').value = cfg.job.title || '';
-  $('cfgSeniority').value = cfg.job.seniority || 'mid';
-  $('cfgEdu').value = cfg.job.education_level || 'bachelor';
-  $('cfgMinYrs').value = cfg.job.min_years_experience ?? 0;
-  $('cfgPrefYrs').value = cfg.job.preferred_years_experience ?? 0;
-  $('cfgCutoff').value = cfg.thresholds.shortlist_score ?? 60;
-  renderChips('reqChips', cfg.job.required_skills || [], 'req');
-  renderChips('prefChips', cfg.job.preferred_skills || [], 'pref');
-  renderChips('kwChips', cfg.job.domain_keywords || [], '');
-  $('stCutoff').textContent = cfg.thresholds.shortlist_score ?? 60;
+  $('cfgTitle').value = job.title || '';
+  $('cfgSeniority').value = job.seniority || 'mid';
+  $('cfgEdu').value = job.education_level || 'bachelor';
+  $('cfgMinYrs').value = job.min_years_experience ?? 0;
+  $('cfgPrefYrs').value = job.preferred_years_experience ?? 0;
+  $('cfgCutoff').value = cutoff;
+  renderChips('reqChips', (job.required_skills || []).filter(s => !(job.must_have_skills || []).includes(s)), 'req');
+  renderChips('prefChips', job.preferred_skills || [], 'pref');
+  renderChips('kwChips', job.domain_keywords || [], '');
 }
 
 async function saveJob() {
-  const payload = {
-    job: {
-      title: $('cfgTitle').value.trim(),
-      seniority: $('cfgSeniority').value,
-      education_level: $('cfgEdu').value,
-      min_years_experience: +$('cfgMinYrs').value || 0,
-      preferred_years_experience: +$('cfgPrefYrs').value || 0,
-      required_skills: chipVals('reqChips'),
-      preferred_skills: chipVals('prefChips'),
-      domain_keywords: chipVals('kwChips'),
-    },
-    thresholds: { shortlist_score: +$('cfgCutoff').value || 60 },
+  const common = {
+    title: $('cfgTitle').value.trim(),
+    seniority: $('cfgSeniority').value,
+    education_level: $('cfgEdu').value,
+    min_years_experience: +$('cfgMinYrs').value || 0,
+    preferred_years_experience: +$('cfgPrefYrs').value || 0,
+    required_skills: chipVals('reqChips'),
+    preferred_skills: chipVals('prefChips'),
+    domain_keywords: chipVals('kwChips'),
   };
   try {
-    await api('/api/config', { method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload) });
-    toast('✅ Requirements saved'); await loadConfig();
-  } catch (e) { toast('⚠ ' + e.message); }
+    if (EDIT_TARGET === '__config__') {
+      await api('/api/config', { method: 'PUT', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ job: common, thresholds: { shortlist_score: +$('cfgCutoff').value || 60 } }) });
+    } else {
+      const current = roleBySlug(EDIT_TARGET) || {};
+      const payload = {
+        ...common,
+        status: $('cfgStatus').value,
+        must_have_skills: chipVals('mustChips'),
+        fields_of_study: chipVals('fieldChips'),
+        signals: chipVals('sigChips'),
+        notes: $('cfgNotes').value.trim(),
+        booking_url: $('cfgBooking').value.trim(),
+        thresholds: { ...(current.thresholds || {}), shortlist_score: +$('cfgCutoff').value || 60 },
+      };
+      await api('/api/roles/' + encodeURIComponent(EDIT_TARGET), { method: 'PUT',
+        headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload) });
+    }
+    toast('✅ Saved — used on the next run');
+    await loadRoles();
+  } catch (e) { toast('⚠ ' + e.message, 5000); }
+}
+
+async function assignRole(file) {
+  const slug = $('assignPick').value;
+  try {
+    const r = await api('/api/candidates/' + encodeURIComponent(file) + '/role', { method: 'POST',
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ slug }) });
+    toast(`✅ ${file} set to “${r.title}” — run the analysis again to score it`, 4500);
+    closeModal();
+  } catch (e) { toast('⚠ ' + e.message, 5000); }
 }
 
 // ------------------------------------------------------------- chips
@@ -372,6 +665,9 @@ function wireChipInput(inputId, chipId, cls) {
 wireChipInput('reqSkillInput', 'reqChips', 'req');
 wireChipInput('prefSkillInput', 'prefChips', 'pref');
 wireChipInput('kwInput', 'kwChips', '');
+wireChipInput('mustSkillInput', 'mustChips', 'req');
+wireChipInput('fieldInput', 'fieldChips', '');
+wireChipInput('sigInput', 'sigChips', '');
 
 // ------------------------------------------------------------- upload
 const drop = $('drop'), fileInput = $('fileInput');
@@ -385,26 +681,36 @@ async function uploadFiles(files) {
   if (!files.length) return;
   const fd = new FormData();
   [...files].forEach(f => fd.append('files', f));
+  if ($('uploadRole').value) fd.append('role', $('uploadRole').value);
   $('analyzeBtn').disabled = true;
   try {
     const r = await api('/api/upload', { method: 'POST', body: fd });
     const ok = r.saved.length, bad = r.rejected.length;
-    toast(`📤 Uploaded ${ok} file(s)` + (bad ? ` — ${bad} rejected` : ''));
+    toast(`📤 Uploaded ${ok} file(s)` + (r.role ? ` for ${r.role}` : '') + (bad ? ` — ${bad} rejected: ` +
+          r.rejected.map(x => `${x.name} (${x.reason})`).join(', ') : '') +
+          (r.renamed?.length ? ` — saved ${r.renamed.map(x => x.from + ' as ' + x.to).join(', ')} (same name, different file)` : ''),
+          bad || r.renamed?.length ? 6000 : 2600);
     await refreshFiles();
+    if (r.analysis && r.analysis.status === 'queued')
+      toast('🤖 A screening run is in progress — these files will be screened right after it', 4500);
 
     // background analysis was auto-triggered → follow it and show decisions
-    if (r.analysis && r.analysis.status === 'started') {
+    if (r.analysis && (r.analysis.status === 'started' || r.analysis.status === 'queued')) {
       toast('🤖 Screening started — results will appear below');
       await pollAnalysis();
       const done = await api('/api/results');   // fetch fresh results (read-only)
       RESULTS = done.results;
       renderAll();
+      loadAlerts();
       await refreshFiles();                     // re-render upload list WITH decisions
       // jump straight to the Results tab so the decision is visible
       document.querySelector('[data-tab="results"]').click();
-      const s = done.results.filter(x => x.decision === 'SHORTLIST').length;
-      const j = done.results.filter(x => x.decision === 'REJECT').length;
-      toast(`✅ Screening done — ${s} shortlisted, ${j} rejected`);
+      const mine = done.results.filter(x => r.saved.includes(x.file));
+      const s = mine.filter(x => x.decision === 'SHORTLIST').length;
+      const j = mine.filter(x => x.decision === 'REJECT').length;
+      const h = mine.filter(x => x.decision === 'ON_HOLD').length;
+      toast(mine.length ? `✅ Uploaded CVs screened — ${s} shortlisted, ${j} rejected` + (h ? `, ${h} on hold` : '')
+                        : 'ℹ Nothing new to screen — these CVs were already processed (duplicates)', 5000);
     }
   } catch (e) { toast('⚠ ' + e.message); }
   $('analyzeBtn').disabled = false;
@@ -429,14 +735,15 @@ async function refreshFiles() {
           const d = f.decision;
           const badge = d === 'SHORTLIST' ? '<span class="tag ok">✔ SHORTLIST</span>'
                       : d === 'REJECT'     ? '<span class="tag no">✖ REJECTED</span>'
-                      : d === 'ON_HOLD'    ? '<span class="tag" style="color:var(--amber);background:#fff7e6">⏳ ON HOLD</span>'
+                      : d === 'ON_HOLD'    ? '<span class="tag hold">⏳ ON HOLD</span>'
+                      : d === 'DUPLICATE'  ? `<span class="tag draft">same CV as ${esc(f.duplicate_of)} — not screened again</span>`
                       : '<span class="tag" style="color:var(--muted)">… pending</span>';
           const score = (f.score !== null && f.score !== undefined) ? ` · ${f.score}` : '';
           const role = f.target_role ? `<br><small style="color:var(--muted)">for ${esc(f.target_role)}</small>` : '';
           return `<div class="filerow"><span>📄 ${esc(f.name)}<br><small style="color:var(--muted)">${badge}${score}</small>${role}</span><span style="color:var(--muted)">${f.size_kb} KB &nbsp; <span class="del" onclick="delFile('${esc(f.name)}')">✕ remove</span></span></div>`;
         }).join('')
       : '<div class="empty">No resumes in input/ yet.</div>';
-    $('stTotal').textContent = r.count;
+    if (!RESULTS.length) $('stTotal').textContent = r.count;   // before any run
   } catch (e) { console.error(e); }
 }
 
@@ -451,49 +758,75 @@ async function runAnalysis() {
   const btn = $('analyzeBtn');
   btn.disabled = true; btn.innerHTML = '<span class="spin"></span>Analyzing…';
   try {
-    await checkJobGate();                       // refresh gate state first
-    if ($('jobGate').style.display !== 'none') {
-      toast('⚠ Fix the job posting first (see banner at top)', 4000);
-      btn.disabled = false; btn.innerHTML = '⚡ Run Analysis';
-      window.scrollTo({ top: 0, behavior: 'smooth' });
-      return;
-    }
     const r = await api('/api/analyze', { method: 'POST' });
     RESULTS = r.results;
     renderAll();
-    toast(`✅ ${r.processed} processed — ${r.shortlisted} shortlisted, ${r.rejected} rejected (${Math.round(r.duration_ms / 1000)}s)`);
+    loadAlerts();
+    await refreshFiles();
+    toast(`✅ ${r.processed} processed — ${r.shortlisted} shortlisted, ${r.rejected} rejected` +
+          (r.on_hold ? `, ${r.on_hold} on hold` : '') + ` (${Math.round(r.duration_ms / 1000)}s)`, 4500);
   } catch (e) { toast('⚠ ' + e.message, 5000); }
   btn.disabled = false; btn.innerHTML = '⚡ Run Analysis';
 }
 
 // ------------------------------------------------------------- render
-function renderAll() {
-  const scored = RESULTS.filter(r => (r.adjusted_score ?? r.score) !== null && (r.adjusted_score ?? r.score) !== undefined);
-  $('stTotal').textContent = RESULTS.length;
-  $('stShort').textContent = RESULTS.filter(r => r.decision === 'SHORTLIST').length;
-  $('stRej').textContent = RESULTS.filter(r => r.decision === 'REJECT').length;
-  $('stAvg').textContent = scored.length ? (scored.reduce((a, r) => a + (r.adjusted_score ?? r.score), 0) / scored.length).toFixed(1) : '—';
-  renderTable();
+function filteredRows() {
+  const q = $('search').value.toLowerCase(), dec = $('filterDec').value, role = $('filterRole').value;
+  const review = $('filterReview').checked;
+  const stage = $('filterStage').value, skill = $('filterSkill').value.trim().toLowerCase();
+  const minExp = parseFloat($('filterExp').value), minScore = parseFloat($('filterScore').value);
+  return RESULTS.filter(r =>
+    (!stage || (r.stage || 'screening') === stage) &&
+    (!skill || (r.skills || []).some(x => x.toLowerCase().includes(skill))) &&
+    (isNaN(minExp) || (r.experience_years || 0) >= minExp) &&
+    (isNaN(minScore) || (scoreOf(r) ?? -1) >= minScore) &&
+    (!dec || r.decision === dec) &&
+    (!role || r.target_slug === role) &&
+    (!review || r.needs_review || r.decision === 'ON_HOLD') &&
+    (!q || (r.name + ' ' + (r.skills || []).join(' ') + ' ' + (r.email || '') + ' ' + (r.target_role || ''))
+            .toLowerCase().includes(q)));
 }
 
-function renderTable() {
-  const q = $('search').value.toLowerCase(), dec = $('filterDec').value;
-  let rows = RESULTS.filter(r =>
-    (!dec || r.decision === dec) &&
-    (!q || (r.name + ' ' + (r.skills || []).join(' ') + ' ' + (r.email || '')).toLowerCase().includes(q)));
-  rows.sort((a, b) => ((a[sortKey] ?? 0) - (b[sortKey] ?? 0)) * sortDir);
-  if (sortKey === 'name') rows.sort((a, b) => a.name.localeCompare(b.name) * sortDir);
+function renderAll() {
+  // stats follow the filters, so picking a role shows that role's numbers
+  const rows = filteredRows();
+  const scored = rows.filter(r => scoreOf(r) !== null && scoreOf(r) !== undefined);
+  $('stTotal').textContent = rows.length;
+  $('stShort').textContent = rows.filter(r => r.decision === 'SHORTLIST').length;
+  $('stRej').textContent = rows.filter(r => r.decision === 'REJECT').length;
+  $('stHold').textContent = rows.filter(r => r.decision === 'ON_HOLD').length;
+  $('stAvg').textContent = scored.length ? (scored.reduce((a, r) => a + scoreOf(r), 0) / scored.length).toFixed(1) : '—';
+  const role = roleBySlug($('filterRole').value);
+  $('stCutoff').textContent = MODE === 'multi_role' && !role ? 'per role' : (role ? roleCutoff(role) : defaultCutoff());
+  $('stCutoff').style.fontSize = $('stCutoff').textContent === 'per role' ? '20px' : '';
+  renderTable(rows);
+}
+
+const DECISION_ORDER = { SHORTLIST: 3, ON_HOLD: 2, REJECT: 1, ERROR: 0 };
+function renderTable(rows = filteredRows()) {
+  const val = r => sortKey === 'score' ? (scoreOf(r) ?? -1)
+                : sortKey === 'decision' ? (DECISION_ORDER[r.decision] ?? 0)
+                : (r[sortKey] ?? 0);
+  rows = [...rows];
+  if (sortKey === 'name' || sortKey === 'target_role')
+    rows.sort((a, b) => String(a[sortKey] || '').localeCompare(String(b[sortKey] || '')) * sortDir);
+  else rows.sort((a, b) => (val(a) - val(b)) * sortDir);
 
   if (!rows.length) { $('tableWrap').innerHTML = '<div class="empty">No matching candidates.</div>'; return; }
+  const arrow = k => sortKey === k ? (sortDir > 0 ? '▲' : '▼') : '';
+  const multi = MODE === 'multi_role';
   $('tableWrap').innerHTML = `<table>
     <thead><tr>
-      <th onclick="setSort('name')">Candidate ${sortKey==='name'?(sortDir>0?'▲':'▼'):''}</th>
-      <th onclick="setSort('score')">Score ${sortKey==='score'?(sortDir>0?'▲':'▼'):''}</th>
-      <th onclick="setSort('experience_years')">Exp ${sortKey==='experience_years'?(sortDir>0?'▲':'▼'):''}</th>
+      <th onclick="setSort('name')">Candidate ${arrow('name')}</th>
+      ${multi ? `<th onclick="setSort('target_role')">Role ${arrow('target_role')}</th>` : ''}
+      <th onclick="setSort('score')">Score ${arrow('score')}</th>
+      <th onclick="setSort('experience_years')">Exp ${arrow('experience_years')}</th>
       <th>Required skills</th>
-      <th onclick="setSort('decision')">Decision ${sortKey==='decision'?(sortDir>0?'▲':'▼'):''}</th>
+      <th onclick="setSort('decision')">Decision ${arrow('decision')}</th>
+      <th>Stage</th>
+      <th>Email candidate</th>
     </tr></thead>
-    <tbody>${rows.map(rowHtml).join('')}</tbody></table>`;
+    <tbody>${rows.map(r => rowHtml(r, multi)).join('')}</tbody></table>`;
 }
 function setSort(k) { sortDir = (sortKey === k) ? -sortDir : -1; sortKey = k; renderTable(); }
 
@@ -503,20 +836,320 @@ function pill(score) {
   return `<span class="score-pill ${cls}">${score}</span>`;
 }
 
-function rowHtml(r) {
+function decisionTag(d) {
+  return d === 'SHORTLIST' ? '<span class="tag ok">SHORTLIST</span>'
+       : d === 'ON_HOLD' ? '<span class="tag hold">ON HOLD</span>'
+       : d === 'ERROR' ? '<span class="tag hold">ERROR</span>'
+       : '<span class="tag no">REJECT</span>';
+}
+
+function rowHtml(r, multi) {
   const reqTot = (r.matched_required?.length || 0) + (r.missing_required?.length || 0);
   const reqCell = reqTot ? `${r.matched_required.length}/${reqTot}` : '—';
-  const score = r.adjusted_score ?? r.score;
-  const decTag = r.decision === 'SHORTLIST' ? '<span class="tag ok">SHORTLIST</span>'
-               : r.decision === 'ON_HOLD' ? '<span class="tag no" style="color:var(--amber);background:#fff7e6">ON_HOLD</span>'
-               : r.decision === 'ERROR' ? '<span class="tag no" style="color:var(--amber)">ERROR</span>'
-               : '<span class="tag no">REJECT</span>';
+  const score = scoreOf(r);
+  const roleCell = r.decision === 'ON_HOLD'
+    ? '<span style="color:var(--amber)">needs a role</span>'
+    : `${esc(r.target_role || '—')}${r.rubric_status === 'draft' ? ' <span class="tag draft">draft rubric</span>' : ''}`;
   return `<tr class="rowsel" onclick="openDetail('${esc(r.id)}')">
-    <td><b>${esc(r.name)}</b><br><small style="color:var(--muted)">${esc(r.file)}</small></td>
-    <td>${score === null || score === undefined ? '<span class="tag no" style="color:var(--muted)">—</span>' : pill(score)}</td>
+    <td><b>${esc(r.name)}</b>${r.needs_review ? ' <span class="flag" title="Role needs HR review">⚑</span>' : ''}
+      <br><small style="color:var(--muted)">${esc(r.file)}</small></td>
+    ${multi ? `<td style="max-width:280px;">${roleCell}</td>` : ''}
+    <td>${score === null || score === undefined ? '<span class="tag" style="color:var(--muted)">—</span>' : pill(score)}</td>
     <td>${r.experience_years ?? 0}y</td>
     <td>${reqCell}</td>
-    <td>${decTag}</td></tr>`;
+    <td>${decisionTag(r.decision)}</td>
+    <td onclick="event.stopPropagation()">${stageCell(r)}</td>
+    <td onclick="event.stopPropagation()">${emailCell(r)}</td></tr>`;
+}
+
+// ------------------------------------------------------------- stages
+function stageCell(r) {
+  if (!canEmail(r)) return '<span style="color:var(--muted)">—</span>';
+  const cur = r.stage || 'screening';
+  return `<select class="stage" onchange="setStage('${esc(r.id)}', this.value)">${Object.entries(STAGES).map(([k, v]) =>
+    `<option value="${k}" ${k === cur ? 'selected' : ''}>${v}</option>`).join('')}</select>`;
+}
+async function setStage(id, stage) {
+  try {
+    await api(`/api/candidates/${encodeURIComponent(id)}/stage`, { method: 'POST',
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ stage }) });
+    const r = RESULTS.find(x => x.id === id); if (r) r.stage = stage;
+    toast(`Stage set to ${STAGES[stage]}`);
+    renderAll();
+  } catch (e) { toast('⚠ ' + e.message, 5000); renderAll(); }
+}
+
+// ------------------------------------------------------------- export
+async function exportRows(format) {
+  const ids = filteredRows().map(r => r.id);
+  if (!ids.length) { toast('No candidates to export'); return; }
+  const res = await fetch('/api/export', { method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ ids, format }) });
+  if (res.status === 401) { showLogin(); return; }
+  if (!res.ok) { toast('⚠ ' + ((await res.json().catch(() => ({}))).detail || res.statusText)); return; }
+  const blob = await res.blob();
+  const name = (res.headers.get('Content-Disposition') || '').match(/filename="([^"]+)"/)?.[1] || `candidates.${format}`;
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  toast(`⬇ Exported ${ids.length} candidate(s) — the ones the filters show`);
+}
+
+// ------------------------------------------------------------- bulk email
+let BULK = null;
+async function openBulk(kind) {
+  kind = kind || ($('filterDec').value === 'SHORTLIST' ? 'advance' : 'reject');
+  const role = $('filterRole').value;
+  let p;
+  try { p = await api(`/api/emails/bulk?kind=${kind}&role=${encodeURIComponent(role)}`); }
+  catch (e) { toast('⚠ ' + e.message, 6000); return; }
+  BULK = p;
+  const roleName = role ? (roleBySlug(role)?.title || role) : 'all roles';
+  $('modalBody').innerHTML = `
+    <button class="close-x" onclick="closeModal()">✕</button>
+    <h2>Email in bulk</h2>
+    <div class="sub">${kind === 'reject' ? 'Rejected' : 'Shortlisted'} candidates · ${esc(roleName)}
+      <span style="color:var(--muted)">(pick a role in the Results filters to narrow this down)</span></div>
+    <div style="display:flex;gap:10px;margin-bottom:12px;">
+      <button class="ghost sm ${kind === 'reject' ? 'stop' : ''}" onclick="openBulk('reject')">Rejection to rejected</button>
+      <button class="ghost sm ${kind === 'advance' ? 'go' : ''}" onclick="openBulk('advance')">Next stage to shortlisted</button>
+    </div>
+    ${p.warnings.map(x => `<div class="notice"><b>Check:</b> ${esc(x)}</div>`).join('')}
+    <label>Send to (${p.recipients.length})</label>
+    <div style="max-height:220px;overflow-y:auto;border:1px solid var(--border);border-radius:9px;padding:6px 12px;">
+      ${p.recipients.length ? p.recipients.map(x => `<label class="recip"><input type="checkbox" class="bulkPick" value="${esc(x.id)}" checked onchange="bulkCount()">
+        <b>${esc(x.name)}</b> <span style="color:var(--muted)">${esc(x.email)} · ${esc(x.role)}</span>
+        ${x.note ? `<span class="tag hold" title="${esc(x.note)}">⚠ emailed before</span>` : ''}</label>`).join('')
+        : '<div class="empty" style="padding:14px 0;">Nobody to email: everyone here was already emailed or can\'t be.</div>'}
+    </div>
+    ${p.skipped.length ? `<details style="margin-top:8px;font-size:12.5px;color:var(--muted);"><summary>${p.skipped.length} left out</summary>
+      ${p.skipped.map(x => `<div style="padding:2px 0;">${esc(x.name)}: ${esc(x.reason)}</div>`).join('')}</details>` : ''}
+    <label>Subject</label><input id="bulkSubject" value="${esc(p.subject)}">
+    <label>Message <span style="text-transform:none;font-weight:400;">({first_name} and {role} are filled in for each person; scores are never included)</span></label>
+    <textarea id="bulkBody" rows="12" style="line-height:1.5;">${esc(p.body)}</textarea>
+    <div style="margin-top:16px;display:flex;gap:10px;">
+      <button class="primary" id="bulkSend" onclick="sendBulk()">✉ Send</button>
+      <button class="ghost" onclick="closeModal()">Cancel</button>
+    </div>`;
+  $('overlay').classList.add('show');
+  bulkCount();
+}
+function bulkPicked() { return [...document.querySelectorAll('.bulkPick:checked')].map(x => x.value); }
+function bulkCount() {
+  const n = bulkPicked().length;
+  $('bulkSend').disabled = !n;
+  $('bulkSend').textContent = `✉ Send ${n} email${n === 1 ? '' : 's'}`;
+}
+async function sendBulk() {
+  const ids = bulkPicked();
+  if (!ids.length || !confirm(`Send ${ids.length} email(s) now? This can't be undone.`)) return;
+  const btn = $('bulkSend');
+  btn.disabled = true; btn.innerHTML = '<span class="spin"></span>Sending…';
+  try {
+    const out = await api('/api/emails/bulk', { method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ kind: BULK.kind, role: BULK.role, ids,
+        subject: $('bulkSubject').value, body: $('bulkBody').value }) });
+    closeModal();
+    toast(`✅ ${out.sent} sent` + (out.failed.length ? `, ⚠ ${out.failed.length} failed (see the alert at the top)` : ''), 6000);
+    RESULTS = (await api('/api/results')).results; renderAll(); loadAlerts();
+  } catch (e) { toast('⚠ ' + e.message, 6000); bulkCount(); }
+}
+
+// ------------------------------------------------------------- alerts
+async function loadAlerts() {
+  let a;
+  try { a = (await api('/api/alerts')).alerts; } catch (e) { return; }
+  $('alertsBanner').style.display = a.length ? '' : 'none';
+  $('alertsTitle').textContent = a.length === 1 ? '1 problem needs a look' : `${a.length} problems need a look`;
+  const SRC = { inbox: 'Inbox', llm: 'AI judge', email: 'Email', bounce: 'Bounce', run: 'Run', retention: 'Deletion' };
+  $('alertsList').innerHTML = a.map(x => `<div class="alert ${x.level === 'warn' ? 'warn' : ''}">
+    <span class="src">${SRC[x.source] || esc(x.source)}</span>
+    <span style="flex:1">${esc(x.message)}<br><small style="color:var(--muted)">${esc(x.last_at)}${x.count > 1 ? ` · happened ${x.count} times` : ''}</small></span>
+    <button class="ghost sm" onclick="dismissAlert('${esc(x.id)}')">Dismiss</button></div>`).join('');
+}
+async function dismissAlert(id) {
+  try { await api(`/api/alerts/${id}/dismiss`, { method: 'POST' }); } catch (e) { toast('⚠ ' + e.message); }
+  loadAlerts();
+}
+async function checkBounces() {
+  try { const r = await api('/api/alerts/check-bounces', { method: 'POST' });
+        toast(r.bounces ? `⚠ ${r.bounces} bounced email(s) found` : '✅ No bounced emails'); }
+  catch (e) { toast('⚠ ' + e.message, 6000); }
+  loadAlerts();
+}
+setInterval(() => { if (!$('loginScreen').classList.contains('show')) loadAlerts(); }, 60000);
+
+// ------------------------------------------------------------- activity
+const ACTION = { sign_in: 'Sign-in', email: 'Email', bulk_email: 'Bulk email', stage: 'Stage', role: 'Role',
+  rubric: 'Rubric', config: 'Settings', upload: 'Upload', delete: 'Delete', export: 'Export',
+  retention_delete: 'Data deletion', undo: 'Undo', account: 'Account', password: 'Password',
+  cleanup: 'Clean-up' };
+async function loadActivity() {
+  try {
+    const { entries } = await api('/api/audit');
+    $('auditWrap').innerHTML = entries.length ? `<table><thead><tr><th>When</th><th>Who</th><th>What</th><th></th></tr></thead><tbody>
+      ${entries.map(e => `<tr><td style="white-space:nowrap;color:var(--muted)">${esc(e.at)}</td>
+        <td>${esc(e.user)}</td>
+        <td><b>${ACTION[e.action] || esc(e.action)}</b> · ${esc(e.summary)}
+          ${e.undone ? `<br><small style="color:var(--muted)">undone by ${esc(e.undone.user)} on ${esc(e.undone.at)}</small>` : ''}</td>
+        <td>${e.can_undo ? `<button class="ghost sm" onclick="undoEntry('${esc(e.id)}')">Undo</button>` : ''}</td></tr>`).join('')}
+      </tbody></table>` : '<div class="empty">Nothing yet.</div>';
+  } catch (e) { $('auditWrap').innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+  loadRetention();
+}
+async function undoEntry(id) {
+  if (!confirm('Undo this change?')) return;
+  try { const r = await api(`/api/audit/${id}/undo`, { method: 'POST' }); toast('↺ Undone: ' + r.summary, 5000); }
+  catch (e) { toast('⚠ ' + e.message, 6000); }
+  loadActivity();
+  try { RESULTS = (await api('/api/results')).results; renderAll(); await loadRoles(); } catch (e) {}
+}
+async function loadRetention() {
+  try {
+    const r = await api('/api/retention');
+    const rule = r.delete_after_days > 0
+      ? `CVs that arrived more than <b>${r.delete_after_days} days</b> ago can be deleted, unless the candidate is at Interview, Offer or Hired.
+         ${r.auto_delete ? 'They are deleted <b>automatically</b> once a day.' : 'Automatic deletion is off; delete them here or with <span class="mono">agent.py purge</span>.'}`
+      : 'Deletion is off (<span class="mono">retention.delete_after_days: 0</span> in config.yaml).';
+    $('retentionWrap').innerHTML = `<div style="font-size:13px;line-height:1.7;margin-bottom:10px;">${rule}
+        CVs deleted from the Upload tab can be restored for ${r.trash_days} days.</div>
+      ${r.due.length ? `<table><thead><tr><th>Arrived</th><th>Age</th><th>Stage</th><th>CV</th></tr></thead><tbody>
+        ${r.due.map(d => `<tr><td>${esc(d.received)}</td><td>${d.age_days} days</td><td>${esc(STAGES[d.stage] || d.stage)}</td>
+          <td><b>${esc(d.name || '')}</b> <small style="color:var(--muted)">${esc(d.file)}</small></td></tr>`).join('')}</tbody></table>
+        <button class="ghost" style="margin-top:12px;border-color:var(--red);color:var(--red);" onclick="purgeDue()">Delete these ${r.due.length} CV(s) for good</button>`
+      : '<div style="color:var(--muted);font-size:13px;">No CVs are due for deletion.</div>'}`;
+    window._DUE = r.due;
+  } catch (e) { $('retentionWrap').innerHTML = `<div class="empty">${esc(e.message)}</div>`; }
+}
+async function purgeDue() {
+  const n = (window._DUE || []).length;
+  const typed = prompt(`This permanently deletes ${n} CV(s), their scorecards, stages and email history. It can't be undone.\n\nType DELETE to confirm.`);
+  if (typed !== 'DELETE') return;
+  try {
+    const r = await api('/api/retention/delete', { method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ files: window._DUE.map(d => d.file), confirm: 'DELETE' }) });
+    toast(`🗑 Deleted ${r.deleted.length} CV(s)`, 5000);
+    RESULTS = (await api('/api/results')).results; renderAll(); loadActivity();
+  } catch (e) { toast('⚠ ' + e.message, 6000); }
+}
+
+// ------------------------------------------------------------- inbox filter
+async function loadInbox() {
+  let r;
+  try { r = await api('/api/inbox'); } catch (e) { return; }
+  $('inboxCard').style.display = r.email_ready || r.entries.length ? '' : 'none';
+  const f = $('inboxFilter').value;
+  const rows = r.entries.filter(e => !f || e.verdict === f);
+  const TAG = { saved: '<span class="tag ok">screened</span>', review: '<span class="tag hold">held for review</span>',
+};
+  $('inboxWrap').innerHTML = rows.length ? rows.map(e => `<div class="filerow" style="align-items:flex-start;">
+      <div style="flex:1;min-width:0;">
+        ${TAG[e.verdict] || ''} <b>${esc(e.subject || '(no subject)')}</b>
+        <div style="color:var(--muted);font-size:12px;">${esc(e.from)} · ${esc(e.checked_at || e.at || '')}</div>
+        ${(e.attachments || []).filter(a => a.action !== 'skip').map(a => `<div style="font-size:12.5px;margin-top:3px;">📎 ${esc(a.saved_as || a.name)}: <span style="color:var(--muted)">${esc(a.why)}</span></div>`).join('')}
+        ${!(e.attachments || []).length && e.reasons?.length ? `<div style="font-size:12.5px;color:var(--muted);margin-top:3px;">${esc(e.reasons.join('; '))}</div>` : ''}
+      </div>
+      ${e.verdict === 'review' ? `<button class="ghost sm" onclick="acceptEmail('${esc(e.uid)}')">It's a CV: screen it</button>` : ''}
+    </div>`).join('') : `<div class="empty" style="padding:18px 0;">${f === 'review' ? 'Nothing to check.' : 'No CVs from email yet.'}</div>`;
+}
+async function acceptEmail(uid) {
+  try {
+    const r = await api(`/api/inbox/${uid}/accept`, { method: 'POST' });
+    toast(`📥 Saved ${r.saved.join(', ')}; screening it now`, 5000);
+    loadInbox(); refreshFiles();
+    if (r.analysis) { await pollAnalysis(); RESULTS = (await api('/api/results')).results; renderAll(); refreshFiles(); }
+  } catch (e) { toast('⚠ ' + e.message, 6000); }
+}
+
+// ------------------------------------------------------------- candidate emails
+const canEmail = r => r.decision === 'SHORTLIST' || r.decision === 'REJECT';
+function emailedTag(r) {
+  if (!r.emailed) return '';
+  const what = r.emailed.decision === 'ADVANCE' ? 'Next stage sent' : 'Rejection sent';
+  return `<span class="tag mail" title="${esc((r.emailed.by === 'agent' ? 'Sent by the agent' : 'Sent by ' + r.emailed.by) + ' on ' + r.emailed.at)}">✉ ${what} ${esc((r.emailed.at || '').slice(0, 10))}</span>`;
+}
+function emailButtons(r) {
+  if (!canEmail(r)) return '<span style="color:var(--muted);font-size:12px;">set a role first</span>';
+  const off = r.email ? '' : 'disabled title="No email address on this CV"';
+  return `<div class="acts">
+    <button class="ghost sm go" ${off} onclick="composeEmail('${esc(r.id)}','advance')">Next stage</button>
+    <button class="ghost sm stop" ${off} onclick="composeEmail('${esc(r.id)}','reject')">Reject</button></div>`;
+}
+function earlierTag(r) {
+  const e = r.emailed_before;
+  if (!e || r.emailed) return '';
+  const what = e.decision === 'ADVANCE' ? 'next-stage email' : 'rejection';
+  return `<span class="tag hold" title="${esc(`Sent a ${what} on ${(e.at || '').slice(0, 10)} for an earlier CV (${e.file || 'unknown file'}). Emailing again is allowed for this new CV.`)}">⚠ emailed before</span>`;
+}
+function askCell(r) {
+  const a = r.asked_role;
+  const noMail = !r.email ? 'disabled title="No email address on this CV"' : '';
+  if (!a) return `<div class="acts"><button class="ghost sm" ${noMail} onclick="askRole('${esc(r.id)}')">✉ Ask which role</button></div>`;
+  const tag = `<span class="tag mail" title="${esc('Asked by ' + (a.by || 'the agent') + ' on ' + a.at)}">✉ Asked for role ${esc((a.at || '').slice(0, 10))}</span>`;
+  const again = r.hold_kind === 'needs_role' && (a.count || 0) < 2
+    ? ` <button class="ghost sm" ${noMail} onclick="askRole('${esc(r.id)}')">Ask again</button>` : '';
+  return tag + again;
+}
+const emailCell = r => r.decision === 'ON_HOLD' ? askCell(r)
+  : r.emailed ? emailedTag(r) : emailButtons(r) + earlierTag(r);
+
+async function askRole(id) {
+  const r = RESULTS.find(x => x.id === id);
+  if (!r) return;
+  const open = ROLES.filter(x => x.status !== 'closed').length;
+  let msg = `Email ${r.name} (${r.email}) from the CV inbox, asking which of the ${open} open roles they are applying for?\n\n` +
+    `When they reply, the agent reads the answer and screens this CV against that role.`;
+  if (r.emailed_before) msg += `\n\nNote: ${r.emailed_before.decision === 'ADVANCE' ? 'a next-stage email' : 'a rejection'} was sent to them on ${(r.emailed_before.at || '').slice(0, 10)} for an earlier CV.`;
+  if (!confirm(msg)) return;
+  try {
+    const out = await api(`/api/candidates/${encodeURIComponent(id)}/ask-role`, {method: 'POST'});
+    Object.assign(r, {hold_kind: 'ask_sent', note: out.note, asked_role: out.asked_role});
+    renderAll();
+    if ($('overlay').classList.contains('show')) openDetail(id);
+    toast(`✅ Asked ${out.to} which role`, 4000);
+  } catch (e) { toast('⚠ ' + e.message, 6000); }
+}
+
+async function composeEmail(id, kind) {
+  let p;
+  try { p = await api(`/api/candidates/${encodeURIComponent(id)}/email?kind=${kind}`); }
+  catch (e) { toast('⚠ ' + e.message, 5000); return; }
+  const title = kind === 'advance' ? 'Move to the next stage' : 'Send a rejection';
+  $('modalBody').innerHTML = `
+    <button class="close-x" onclick="closeModal()">✕</button>
+    <h2>${title}</h2>
+    <div class="sub">${esc(p.name)} · ${esc(p.role)}</div>
+    ${p.blocking.map(x => `<div class="notice"><b>Can't send:</b> ${esc(x)}</div>`).join('')}
+    ${p.already ? `<div class="notice"><b>Already emailed:</b> ${p.already.decision === 'ADVANCE' ? 'next stage' : 'rejection'}
+      on ${esc(p.already.at)} (${p.already.by === 'agent' ? 'by the agent' : 'by ' + esc(p.already.by)}). Sending again emails them a second time.</div>` : ''}
+    ${p.warnings.map(x => `<div class="notice"><b>Check:</b> ${esc(x)}</div>`).join('')}
+    <label>To</label><input value="${esc(p.to || 'no email address on this CV')}" disabled>
+    <label>Subject</label><input id="mailSubject" value="${esc(p.subject)}">
+    <label>Message <span style="text-transform:none;font-weight:400;">(you can edit it; scores are never included)</span></label>
+    <textarea id="mailBody" rows="14" style="line-height:1.5;">${esc(p.body)}</textarea>
+    <div style="margin-top:16px;display:flex;gap:10px;">
+      <button class="primary" id="mailSend" ${p.can_send ? '' : 'disabled'}
+        onclick="sendEmail('${esc(id)}','${kind}',${p.already ? 'true' : 'false'})">✉ Send to ${esc(p.to || 'candidate')}</button>
+      <button class="ghost" onclick="openDetail('${esc(id)}')">Cancel</button>
+    </div>`;
+  $('overlay').classList.add('show');
+}
+
+async function sendEmail(id, kind, resend) {
+  const btn = $('mailSend');
+  btn.disabled = true; btn.innerHTML = '<span class="spin"></span>Sending…';
+  try {
+    const out = await api(`/api/candidates/${encodeURIComponent(id)}/email`, {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({kind, subject: $('mailSubject').value, body: $('mailBody').value, resend})});
+    const r = RESULTS.find(x => x.id === id);
+    if (r) r.emailed = out.emailed;
+    renderAll();
+    closeModal();
+    toast(`✅ Email sent to ${out.to}`, 4000);
+  } catch (e) {
+    toast('⚠ ' + e.message, 6000);
+    btn.disabled = false; btn.innerHTML = '✉ Try again';
+  }
 }
 
 // ------------------------------------------------------------- modal
@@ -531,25 +1164,46 @@ function openDetail(id) {
     <div class="bar-bg"><div class="bar-fill" style="width:${val ?? 0}%"></div></div><b>${val ?? 0}</b></div>`;
   const chipsHtml = (items, ok) => items?.length
     ? items.map(s => `<span class="chip" style="border-color:${ok ? 'var(--green)' : 'var(--red)'}">${esc(s)}</span>`).join('') : '<span style="color:var(--muted)">none</span>';
+  const held = r.decision === 'ON_HOLD';
+  const multi = MODE === 'multi_role';
+  const openRoles = ROLES.filter(x => x.status !== 'closed');
+  const assignBox = multi && openRoles.length ? `
+    <div class="notice" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+      <span>${held ? '<b>Assign a role</b> to score this CV:' : r.needs_review ? '<b>Confirm or change the role:</b>' : 'Change role:'}</span>
+      <select id="assignPick" style="max-width:340px;">${openRoles.map(x =>
+        `<option value="${esc(x.slug)}" ${x.slug === r.target_slug ? 'selected' : ''}>${esc(x.title)}</option>`).join('')}</select>
+      <button class="ghost" onclick="assignRole('${esc(r.file)}')">Set role</button>
+    </div>` : '';
 
   $('modalBody').innerHTML = `
     <button class="close-x" onclick="closeModal()">✕</button>
     <h2>${esc(r.name)}</h2>
     <div class="sub">${esc(r.max_job_title || '—')} · ${r.experience_years}y exp · ${esc(r.email || 'no email')}
       ${r.routed_to ? ` · <a href="/api/download/${esc(r.routed_to)}" style="color:var(--accent)">routed file</a>` : ''}</div>
-    <div style="display:flex;gap:14px;align-items:center;margin-bottom:6px;flex-wrap:wrap;">
-      ${pill(r.adjusted_score ?? r.score)}
-      ${r.decision === 'SHORTLIST' ? '<span class="tag ok">SHORTLIST — next round</span>' : '<span class="tag no">REJECTED</span>'}
+    ${multi && !held ? `<div style="font-size:13px;margin:-8px 0 12px;">Scored for <b>${esc(r.target_role || '—')}</b>
+      <span style="color:var(--muted)">${r.role_evidence ? '· ' + esc(r.role_evidence) : ''} · cutoff ${r.cutoff ?? defaultCutoff()}</span>
+      ${r.rubric_status === 'draft' ? ' <span class="tag draft">draft rubric</span>' : ''}</div>` : ''}
+    ${r.needs_review ? `<div class="notice"><b>⚑ Needs HR review:</b> ${esc(r.review_reason)}</div>` : ''}
+    ${held ? `<div class="notice"><b>On hold:</b> ${esc(r.note || 'no role yet')}
+      ${r.hold_kind === 'needs_role' || r.asked_role ? `<div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;">${askCell(r)}</div>` : ''}
+      ${r.emailed_before ? `<div style="margin-top:6px;color:var(--muted)">⚠ ${esc(r.emailed_before.decision === 'ADVANCE' ? 'A next-stage email' : 'A rejection')} was sent to this person on ${esc((r.emailed_before.at || '').slice(0, 10))} for an earlier CV (${esc(r.emailed_before.file || '')}).</div>` : ''}</div>` : ''}
+    ${assignBox}
+    ${canEmail(r) ? `<div class="notice" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;background:var(--panel2);border-color:var(--border);">
+      <span><b style="color:var(--text)">Email candidate:</b></span>${emailButtons(r)}${emailedTag(r)}${earlierTag(r)}
+      <span style="flex:1"></span><span><b style="color:var(--text)">Stage:</b></span>${stageCell(r)}</div>` : ''}
+    ${held ? '' : `<div style="display:flex;gap:14px;align-items:center;margin-bottom:6px;flex-wrap:wrap;">
+      ${pill(scoreOf(r))}
+      ${r.decision === 'SHORTLIST' ? '<span class="tag ok">SHORTLIST — next round</span>' : decisionTag(r.decision)}
       ${r.rule_score != null && r.adjusted_score != null && r.rule_score !== r.adjusted_score
         ? `<span style="color:var(--muted);font-size:12px;">rule engine ${r.rule_score} → agent-adjusted ${r.adjusted_score}</span>` : ''}
-    </div>
+    </div>`}
     ${(r.audit_findings || []).length ? `<div style="margin:10px 0;">
       <b style="font-size:12.5px;color:var(--muted);">AGENT SELF-AUDIT FINDINGS</b>
       ${r.audit_findings.map(f => `<div style="font-size:12.5px;padding:4px 0;color:var(--muted);">
         ${f.severity === 'error' ? '🔴' : f.severity === 'warn' ? '🟡' : '🔵'} ${esc(f.message)}
         ${f.delta ? ` <i>(score ${f.delta > 0 ? '+' : ''}${f.delta})</i>` : ''}</div>`).join('')}
     </div>` : ''}
-    <div class="bars">
+    ${held ? '' : `<div class="bars">
       ${bar('Skills', b.skills)}${bar('Experience', b.experience)}${bar('Education', b.education)}
       ${bar('Keywords', b.keywords)}${bar('Quality', b.quality)}
     </div>
@@ -557,6 +1211,8 @@ function openDetail(id) {
     <div class="chips">${chipsHtml(r.matched_required, true)}</div>
     <h3 style="font-size:13px;margin:14px 0 6px;">Missing required (${r.missing_required?.length || 0})</h3>
     <div class="chips">${chipsHtml(r.missing_required, false)}</div>
+    <h3 style="font-size:13px;margin:14px 0 6px;">Matched preferred (${r.matched_preferred?.length || 0})</h3>
+    <div class="chips">${chipsHtml(r.matched_preferred, true)}</div>`}
     <h3 style="font-size:13px;margin:14px 0 6px;">All detected skills (${r.skills?.length || 0})</h3>
     <div class="chips">${r.skills?.map(s => `<span class="chip">${esc(s)}</span>`).join('') || '<span style="color:var(--muted)">none</span>'}</div>
     <h3 style="font-size:13px;margin:14px 0 6px;">Reasons</h3>
@@ -629,7 +1285,185 @@ async function loadTrajectory() {
   }
 }
 
-boot();
+// ------------------------------------------------------------- settings tab
+function loadSettings() {
+  loadTemplates(); loadDigest(); loadCleanup();
+  $('accountsCard').style.display = IS_ADMIN ? '' : 'none';
+  if (IS_ADMIN) loadAccounts();
+}
+
+let TPL = null, TPL_KIND = 'reject';
+async function loadTemplates(kind) {
+  try { TPL = await api('/api/email-templates'); } catch (e) { $('tplWrap').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  if (kind) TPL_KIND = kind;
+  const t = TPL.templates[TPL_KIND], ph = TPL.placeholders[TPL_KIND];
+  $('tplWrap').innerHTML = `
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+      ${Object.entries(TPL.kinds).map(([k, label]) => `<button class="ghost sm ${k === TPL_KIND ? 'go' : ''}" onclick="loadTemplates('${k}')">${esc(label)}${TPL.templates[k].custom ? ' ✎' : ''}</button>`).join('')}
+    </div>
+    <div style="font-size:12.5px;color:var(--muted);line-height:1.7;margin-bottom:6px;">
+      Placeholders: ${Object.entries(ph).map(([p, d]) => `<span class="mono" style="color:var(--text)">{${p}}</span> ${esc(d)}`).join(' · ')}
+      ${t.custom ? '<br><b style="color:var(--text)">✎ Your wording</b> (not the default)' : '<br>This is the default wording.'}</div>
+    <label>Subject</label><input id="tplSubject" value="${esc(t.subject)}">
+    <label>Message</label><textarea id="tplBody" rows="14" style="line-height:1.5;">${esc(t.body)}</textarea>
+    <div id="tplMsg" style="font-size:13px;min-height:18px;margin-top:8px;"></div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;">
+      <button class="primary" onclick="saveTemplate()">Save</button>
+      <button class="ghost" onclick="previewTemplate()">Preview with an example</button>
+      ${t.custom ? '<button class="ghost" onclick="resetTemplate()">Go back to the default</button>' : ''}
+    </div>
+    <pre id="tplPreview" style="display:none;white-space:pre-wrap;background:var(--panel2);border:1px solid var(--border);border-radius:9px;padding:12px;margin-top:12px;font-size:12.5px;"></pre>`;
+}
+async function saveTemplate() {
+  try {
+    await api('/api/email-templates', { method: 'PUT', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ kind: TPL_KIND, subject: $('tplSubject').value, body: $('tplBody').value }) });
+    toast('✅ Template saved', 3000); loadTemplates();
+  } catch (e) { $('tplMsg').style.color = 'var(--red)'; $('tplMsg').textContent = e.message; }
+}
+async function resetTemplate() {
+  if (!confirm('Go back to the default wording for this email?')) return;
+  try {
+    await api('/api/email-templates', { method: 'PUT', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ kind: TPL_KIND, reset: true }) });
+    toast('↺ Default wording restored', 3000); loadTemplates();
+  } catch (e) { toast('⚠ ' + e.message, 5000); }
+}
+async function previewTemplate() {
+  const p = await api('/api/email-templates/preview', { method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ kind: TPL_KIND, subject: $('tplSubject').value, body: $('tplBody').value }) });
+  const box = $('tplPreview');
+  box.style.display = '';
+  box.textContent = p.problem ? '⚠ ' + p.problem : `Subject: ${p.subject}\n\n${p.body}`;
+}
+
+async function loadDigest() {
+  let d;
+  try { d = await api('/api/digest'); } catch (e) { $('digestWrap').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  const s = d.settings;
+  const hours = Array.from({length: 24}, (_, h) => `<option value="${h}" ${h === s.hour ? 'selected' : ''}>${String(h).padStart(2, '0')}:00</option>`).join('');
+  $('digestWrap').innerHTML = `
+    <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:flex-end;">
+      <label style="display:flex;gap:8px;align-items:center;text-transform:none;font-size:13px;color:var(--text);margin:0;">
+        <input type="checkbox" id="dgOn" ${s.enabled ? 'checked' : ''} style="width:auto;"> Send it every day</label>
+      <div><label>At</label><select id="dgHour">${hours}</select></div>
+      <div><label>"Too long at a stage" after</label><input id="dgStale" type="number" min="1" max="365" value="${s.stale_days}" style="width:90px;"> days</div>
+    </div>
+    <label>Send to <span style="text-transform:none;font-weight:400;">(comma-separated; empty = ${esc(d.recipients.join(', ') || 'hr_outbox.to in email_config.json')})</span></label>
+    <input id="dgTo" value="${esc(s.to)}" placeholder="${esc(d.recipients.join(', '))}">
+    <div style="font-size:12.5px;color:var(--muted);margin-top:8px;">Last sent: ${esc(d.last_sent || 'never')}</div>
+    <div style="display:flex;gap:10px;margin-top:12px;flex-wrap:wrap;">
+      <button class="primary" onclick="saveDigest()">Save</button>
+      <button class="ghost" onclick="$('dgPreview').style.display = $('dgPreview').style.display ? '' : 'none'">Show today's digest</button>
+      <button class="ghost" onclick="sendDigest()">Send it now</button>
+    </div>
+    <pre id="dgPreview" style="display:none;white-space:pre-wrap;background:var(--panel2);border:1px solid var(--border);border-radius:9px;padding:12px;margin-top:12px;font-size:12.5px;">${esc('Subject: ' + d.preview.subject + '\n\n' + d.preview.body)}</pre>`;
+}
+async function saveDigest() {
+  try {
+    await api('/api/digest', { method: 'PUT', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ enabled: $('dgOn').checked, hour: +$('dgHour').value, stale_days: +$('dgStale').value, to: $('dgTo').value }) });
+    toast('✅ Digest settings saved', 3000); loadDigest();
+  } catch (e) { toast('⚠ ' + e.message, 5000); }
+}
+async function sendDigest() {
+  if (!confirm("Send today's digest now?")) return;
+  try { const r = await api('/api/digest/send', { method: 'POST' }); toast('✅ Digest sent to ' + r.to.join(', '), 4000); loadDigest(); }
+  catch (e) { toast('⚠ ' + e.message, 6000); }
+}
+
+async function loadAccounts() {
+  let d;
+  try { d = await api('/api/users'); } catch (e) { $('accountsWrap').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  $('accountsWrap').innerHTML = `
+    <table><thead><tr><th>Email</th><th>Name</th><th>Admin</th><th>Added</th><th></th></tr></thead><tbody>
+    ${d.users.map(u => `<tr><td>${esc(u.email)}${u.email === d.you ? ' <span style="color:var(--muted)">(you)</span>' : ''}
+        ${u.invited ? ' <span class="tag hold">invited, no password yet</span>' : ''}</td>
+      <td>${esc(u.name || '—')}</td>
+      <td><input type="checkbox" style="width:auto" ${u.admin ? 'checked' : ''} ${u.email === d.you ? 'disabled title="You can\'t change your own admin rights"' : ''}
+        onchange="setAdmin('${esc(u.email)}', this.checked)"></td>
+      <td style="color:var(--muted)">${esc((u.created || '').slice(0, 10))}${u.added_by ? ' by ' + esc(u.added_by) : ''}</td>
+      <td><div class="acts">
+        <button class="ghost sm" onclick="sendReset('${esc(u.email)}', ${u.invited})">${u.invited ? 'Resend invitation' : 'Send reset link'}</button>
+        ${u.email === d.you ? '' : `<button class="ghost sm stop" onclick="removeUser('${esc(u.email)}')">Remove</button>`}</div></td></tr>`).join('')}
+    </tbody></table>
+    <div style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border);">
+      <b style="font-size:13px;">Add someone</b>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;">
+        <div style="flex:1;min-width:220px;"><label>Email</label><input id="newEmail" type="email"></div>
+        <div style="flex:1;min-width:160px;"><label>Name</label><input id="newName"></div>
+        <label style="display:flex;gap:6px;align-items:center;text-transform:none;font-size:13px;color:var(--text);margin:0 0 10px;">
+          <input type="checkbox" id="newAdmin" style="width:auto;"> Admin</label>
+      </div>
+      <label style="display:flex;gap:6px;align-items:center;text-transform:none;font-size:13px;color:var(--text);">
+        <input type="radio" name="newHow" value="invite" checked style="width:auto;" onchange="$('newPassRow').style.display='none'"> Email them an invitation to choose their own password (recommended)</label>
+      <label style="display:flex;gap:6px;align-items:center;text-transform:none;font-size:13px;color:var(--text);">
+        <input type="radio" name="newHow" value="password" style="width:auto;" onchange="$('newPassRow').style.display=''"> Set a temporary password now and tell them yourself</label>
+      <div id="newPassRow" style="display:none;"><label>Temporary password</label><input id="newPass" type="password" autocomplete="new-password"></div>
+      <div id="newMsg" style="font-size:13px;min-height:18px;margin-top:8px;color:var(--red);"></div>
+      <button class="primary" onclick="addUser()">Add account</button>
+    </div>`;
+}
+async function addUser() {
+  const how = document.querySelector('input[name="newHow"]:checked').value;
+  const body = { email: $('newEmail').value, name: $('newName').value, admin: $('newAdmin').checked };
+  if (how === 'password') body.password = $('newPass').value;
+  try {
+    const r = await api('/api/users', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
+    toast(r.invited ? `✅ Invitation sent to ${r.user.email}` : `✅ Account added for ${r.user.email}`, 4000);
+    loadAccounts();
+  } catch (e) { $('newMsg').textContent = e.message; }
+}
+async function setAdmin(email, admin) {
+  try { await api('/api/users/' + encodeURIComponent(email), { method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ admin }) }); toast('✅ Saved', 2500); }
+  catch (e) { toast('⚠ ' + e.message, 5000); }
+  loadAccounts();
+}
+async function removeUser(email) {
+  if (!confirm(`Remove the account for ${email}? They are signed out at once.`)) return;
+  try { await api('/api/users/' + encodeURIComponent(email), { method: 'DELETE' }); toast('Account removed', 3000); }
+  catch (e) { toast('⚠ ' + e.message, 5000); }
+  loadAccounts();
+}
+async function sendReset(email, invited) {
+  if (!confirm(invited ? `Email ${email} a new invitation?` : `Email ${email} a link to choose a new password?`)) return;
+  try { await api('/api/users/' + encodeURIComponent(email) + '/send-reset', { method: 'POST' }); toast('✅ Sent to ' + email, 3500); }
+  catch (e) { toast('⚠ ' + e.message, 6000); }
+}
+
+async function loadCleanup() {
+  let d;
+  try { d = await api('/api/cleanup'); } catch (e) { $('cleanupWrap').innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  if (!d.questions.length && !d.not_cvs.length) { $('cleanupWrap').innerHTML = '<div class="empty">Nothing to clean up.</div>'; return; }
+  $('cleanupWrap').innerHTML = `
+    ${d.questions.length ? `<b style="font-size:13px;">Old "which role?" questions (${d.questions.length})</b>
+      <div style="font-size:12.5px;color:var(--muted);margin:2px 0 6px;">The agent stops waiting for these replies. Nothing is emailed.</div>
+      ${d.questions.map(q => `<label class="recip"><input type="checkbox" class="cuQ" value="${esc(q.id)}" checked>
+        <b>${esc(q.file)}</b> <span style="color:var(--muted)">${esc(q.email || 'no email')} · asked ${esc((q.asked_at || '').slice(0, 10))} · ${esc(q.reason)}</span></label>`).join('')}` : ''}
+    ${d.not_cvs.length ? `<div style="margin-top:12px;"><b style="font-size:13px;">Files that may not be CVs (${d.not_cvs.length})</b>
+      <div style="font-size:12.5px;color:var(--muted);margin:2px 0 6px;">Ticked: clearly not a CV. Unticked: the agent isn't sure, so you decide.
+        Ticked files go to the trash; restore them from the Activity tab (Undo). A document that reads like a CV won't appear here:
+        delete it from the Upload tab.</div>
+      ${d.not_cvs.map(f => `<label class="recip"><input type="checkbox" class="cuF" value="${esc(f.file)}" ${f.verdict === 'not_cv' ? 'checked' : ''}>
+        <b>${esc(f.file)}</b> <span style="color:var(--muted)">${f.verdict === 'not_cv' ? 'not a CV' : f.verdict === 'unreadable' ? "can't be read" : 'not sure'}
+        · arrived ${esc(f.arrived)} · ${esc(f.reasons.join('; '))}</span></label>`).join('')}</div>` : ''}
+    <button class="primary" style="margin-top:12px;" onclick="applyCleanup()">Clean up the ticked items</button>`;
+}
+async function applyCleanup() {
+  const questions = [...document.querySelectorAll('.cuQ:checked')].map(x => x.value);
+  const files = [...document.querySelectorAll('.cuF:checked')].map(x => x.value);
+  if (!questions.length && !files.length) return;
+  if (!confirm(`Remove ${questions.length} old question(s) and move ${files.length} file(s) to the trash?`)) return;
+  try {
+    const r = await api('/api/cleanup', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ questions, files }) });
+    toast(`✅ Removed ${r.questions_removed} question(s), moved ${r.files_trashed.length} file(s) to the trash`, 5000);
+    loadCleanup();
+    try { RESULTS = (await api('/api/results')).results; renderAll(); } catch (e) {}
+  } catch (e) { toast('⚠ ' + e.message, 6000); }
+}
+
+if (location.hash.startsWith('#reset=')) startReset(decodeURIComponent(location.hash.slice(7)));
+else boot();
 </script>
 </body>
 </html>

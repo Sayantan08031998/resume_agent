@@ -42,10 +42,12 @@ def generate_visual_report(evaluations: list[Evaluation], job: dict, out_dir: Pa
     shortlisted = [e for e in evaluations if e.decision == "SHORTLIST"]
     rejected = [e for e in evaluations if e.decision == "REJECT"]
 
-    _chart_score_distribution(evaluations, cutoff, out_dir)
+    # one cutoff line only makes sense when every CV was judged on one role
+    show_cutoff = not job.get("multi_role")
+    _chart_score_distribution(evaluations, cutoff, out_dir, show_cutoff)
     _chart_component_breakdown(evaluations, out_dir)
     _chart_skill_gap(evaluations, job, out_dir)
-    _chart_experience_scatter(evaluations, cutoff, out_dir)
+    _chart_experience_scatter(evaluations, cutoff, out_dir, show_cutoff)
     _chart_radar_top(shortlisted or evaluations, job, out_dir)
 
     html = _build_html(evaluations, shortlisted, rejected, job, cutoff, out_dir)
@@ -67,16 +69,17 @@ def _names(evaluations: list[Evaluation]) -> list[str]:
     return names
 
 
-def _chart_score_distribution(evaluations: list[Evaluation], cutoff: float, out_dir: Path) -> None:
-    scores = [e.total_score for e in evaluations]
+def _chart_score_distribution(evaluations: list[Evaluation], cutoff: float, out_dir: Path,
+                              show_cutoff: bool = True) -> None:
     fig, ax = plt.subplots(figsize=(8, 4.5))
     bins = range(0, 105, 10)
-    colors = [C_PASS if s >= cutoff else C_FAIL for s in scores]
-    ax.hist([s for s in scores if s >= cutoff], bins=bins, color=C_PASS, alpha=0.75,
-            label=f"Shortlisted (>= {cutoff:.0f})", edgecolor="white")
-    ax.hist([s for s in scores if s < cutoff], bins=bins, color=C_FAIL, alpha=0.75,
-            label=f"Rejected (< {cutoff:.0f})", edgecolor="white")
-    ax.axvline(cutoff, color=C_ACCENT, linestyle="--", linewidth=2, label=f"Cutoff = {cutoff:.0f}")
+    # colour by the actual decision: a hard-rule reject can score above the cutoff
+    ax.hist([e.total_score for e in evaluations if e.decision == "SHORTLIST"], bins=bins,
+            color=C_PASS, alpha=0.75, label="Shortlisted", edgecolor="white")
+    ax.hist([e.total_score for e in evaluations if e.decision != "SHORTLIST"], bins=bins,
+            color=C_FAIL, alpha=0.75, label="Rejected", edgecolor="white")
+    if show_cutoff:
+        ax.axvline(cutoff, color=C_ACCENT, linestyle="--", linewidth=2, label=f"Cutoff = {cutoff:.0f}")
     ax.set_xlabel("Total score (0–100)")
     ax.set_ylabel("Candidates")
     ax.set_title("Score distribution")
@@ -117,16 +120,22 @@ def _chart_component_breakdown(evaluations: list[Evaluation], out_dir: Path) -> 
 
 
 def _chart_skill_gap(evaluations: list[Evaluation], job: dict, out_dir: Path) -> None:
-    required = job.get("required_skills", [])
-    if not required:
-        return
-    counts = {skill: 0 for skill in required}
+    # coverage among the candidates whose own role requires the skill, so
+    # CVs scored against different roles can share one chart
+    have: dict[str, int] = {}
+    need: dict[str, int] = {}
     for e in evaluations:
+        for skill in e.matched_required + e.missing_required:
+            need[skill] = need.get(skill, 0) + 1
         for skill in e.matched_required:
-            counts[skill] = counts.get(skill, 0) + 1
+            have[skill] = have.get(skill, 0) + 1
+    if not need:
+        need = {skill: len(evaluations) for skill in job.get("required_skills", [])}
     total = max(len(evaluations), 1)
-    skills_sorted = sorted(required, key=lambda s: counts[s])
-    pct = [counts[s] / total * 100 for s in skills_sorted]
+    skills_sorted = sorted(need, key=lambda s: have.get(s, 0) / max(need[s], 1))[:15]
+    pct = [have.get(s, 0) / max(need[s], 1) * 100 for s in skills_sorted]
+    if not skills_sorted:
+        skills_sorted, pct = ["(no required skills)"], [0.0]
 
     fig, ax = plt.subplots(figsize=(8, max(3.5, len(skills_sorted) * 0.5)))
     bars = ax.barh(skills_sorted, pct, color=[C_PASS if p >= 50 else C_FAIL for p in pct],
@@ -135,7 +144,7 @@ def _chart_skill_gap(evaluations: list[Evaluation], job: dict, out_dir: Path) ->
         ax.text(bar.get_width() + 1.5, bar.get_y() + bar.get_height() / 2,
                 f"{p:.0f}%", va="center", fontsize=9)
     ax.set_xlabel("% of candidates with this skill")
-    ax.set_title(f"Required-skill coverage (n={total})")
+    ax.set_title(f"Required-skill coverage (n={total}; % of candidates whose role requires it)")
     ax.set_xlim(0, 112)
     ax.spines[["top", "right"]].set_visible(False)
     fig.tight_layout()
@@ -143,7 +152,8 @@ def _chart_skill_gap(evaluations: list[Evaluation], job: dict, out_dir: Path) ->
     plt.close(fig)
 
 
-def _chart_experience_scatter(evaluations: list[Evaluation], cutoff: float, out_dir: Path) -> None:
+def _chart_experience_scatter(evaluations: list[Evaluation], cutoff: float, out_dir: Path,
+                              show_cutoff: bool = True) -> None:
     fig, ax = plt.subplots(figsize=(7, 4.5))
     for decision, color, label in (("SHORTLIST", C_PASS, "Shortlisted"), ("REJECT", C_FAIL, "Rejected")):
         xs = [e.candidate.total_experience_years for e in evaluations if e.decision == decision]
@@ -153,7 +163,8 @@ def _chart_experience_scatter(evaluations: list[Evaluation], cutoff: float, out_
     for e in evaluations:
         ax.annotate(e.candidate.name.split()[0], (e.candidate.total_experience_years, e.total_score),
                     xytext=(6, 4), textcoords="offset points", fontsize=8, color="#374151")
-    ax.axhline(cutoff, color=C_ACCENT, linestyle="--", linewidth=1.5, label=f"Cutoff = {cutoff:.0f}")
+    if show_cutoff:
+        ax.axhline(cutoff, color=C_ACCENT, linestyle="--", linewidth=1.5, label=f"Cutoff = {cutoff:.0f}")
     ax.set_xlabel("Years of experience")
     ax.set_ylabel("Total score")
     ax.set_title("Experience vs score")
@@ -205,13 +216,14 @@ def _build_html(evaluations, shortlisted, rejected, job, cutoff, out_dir) -> str
     pass_rate = len(shortlisted) / max(total, 1) * 100
 
     # ---- narrative summary ------------------------------------------
+    multi = bool(job.get("multi_role"))
     insights: list[str] = []
     if total == 0:
         insights.append("No resumes were processed.")
     else:
         insights.append(
-            f"<b>{len(shortlisted)} of {total}</b> candidates ({pass_rate:.0f}%) cleared the "
-            f"cutoff of {cutoff:.0f} and move to the next round."
+            f"<b>{len(shortlisted)} of {total}</b> candidates ({pass_rate:.0f}%) were shortlisted "
+            f"and move to the next round."
         )
         if shortlisted:
             best = max(shortlisted, key=lambda e: e.total_score)
@@ -228,12 +240,15 @@ def _build_html(evaluations, shortlisted, rejected, job, cutoff, out_dir) -> str
             worst = sorted(missing_pool.items(), key=lambda kv: -kv[1])[:3]
             worst_s = ", ".join(f"<b>{s}</b> (missing in {n})" for s, n in worst)
             insights.append(f"Biggest skill gaps across the pool: {worst_s}.")
-        if avg < cutoff and total > 1:
+        if avg < cutoff and total > 1 and not multi:
             insights.append(
                 "Average score is below cutoff — consider whether the requirement bar "
                 "(required skills or experience floor) is set higher than the market offers."
             )
-        near = [e for e in rejected if cutoff - e.total_score <= 10]
+        # rejected on score alone (no hard-rule failure) and close to the cutoff
+        near = [e for e in rejected
+                if 0 < cutoff - e.total_score <= 10
+                and not any(r.startswith("failed hard rules") for r in e.reasons)]
         if near:
             names = ", ".join(f"{e.candidate.name} ({e.total_score:.0f})" for e in near)
             insights.append(
@@ -243,10 +258,11 @@ def _build_html(evaluations, shortlisted, rejected, job, cutoff, out_dir) -> str
     rows = ""
     for i, e in enumerate(sorted(evaluations, key=lambda x: x.total_score, reverse=True), 1):
         badge = "pass" if e.decision == "SHORTLIST" else "fail"
-        reason = next((r for r in e.reasons if r.startswith(("failed", "score"))), "")
+        reason = next((r for r in e.reasons if r.startswith(("failed", "score", "agent override"))), "")
+        role_cell = f"<td class='sub'>{e.target_role or '—'}</td>" if multi else ""
         rows += (
             f"<tr><td>{i}</td><td><b>{e.candidate.name}</b><br>"
-            f"<span class='sub'>{e.candidate.email or '—'}</span></td>"
+            f"<span class='sub'>{e.candidate.email or '—'}</span></td>{role_cell}"
             f"<td class='score'>{e.total_score:.1f}</td>"
             f"<td>{e.candidate.total_experience_years:.1f}y</td>"
             f"<td>{len(e.matched_required)}/{len(e.matched_required) + len(e.missing_required)}</td>"
@@ -255,6 +271,23 @@ def _build_html(evaluations, shortlisted, rejected, job, cutoff, out_dir) -> str
         )
 
     insight_html = "".join(f"<li>{t}</li>" for t in insights)
+
+    role_section = ""
+    if multi:
+        per_role: dict[str, list] = {}
+        for e in evaluations:
+            per_role.setdefault(e.target_role or "—", []).append(e)
+        role_rows = "".join(
+            f"<tr><td><b>{role}</b></td><td>{len(es)}</td>"
+            f"<td class='green'>{sum(e.decision == 'SHORTLIST' for e in es)}</td>"
+            f"<td class='red'>{sum(e.decision != 'SHORTLIST' for e in es)}</td>"
+            f"<td>{sum(e.total_score for e in es) / len(es):.1f}</td></tr>"
+            for role, es in sorted(per_role.items()))
+        role_section = (
+            "<h2>By role</h2><table><tr><th>Role</th><th>Candidates</th><th>Shortlisted</th>"
+            f"<th>Rejected</th><th>Avg score</th></tr>{role_rows}</table>")
+    meta_cutoff = "Cutoff set per role" if multi else f"Cutoff {cutoff:.0f}/100"
+    role_th = "<th>Role</th>" if multi else ""
 
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
@@ -292,7 +325,7 @@ def _build_html(evaluations, shortlisted, rejected, job, cutoff, out_dir) -> str
 </style></head><body><div class="wrap">
 <h1>Resume Analysis Report</h1>
 <div class="meta">Position: <b>{job.get('title', '—')}</b> · {job.get('department', '')}
-&nbsp;|&nbsp; Generated {now} &nbsp;|&nbsp; Cutoff {cutoff:.0f}/100</div>
+&nbsp;|&nbsp; Generated {now} &nbsp;|&nbsp; {meta_cutoff}</div>
 
 <div class="cards">
   <div class="card"><div class="num">{total}</div><div class="lbl">Resumes processed</div></div>
@@ -304,6 +337,7 @@ def _build_html(evaluations, shortlisted, rejected, job, cutoff, out_dir) -> str
 
 <h2>Key takeaways</h2>
 <div class="panel"><ul class="insights">{insight_html}</ul></div>
+{role_section}
 
 <h2>Score distribution</h2>
 <img class="chart" src="{_img64(out_dir / 'score_distribution.png')}">
@@ -322,7 +356,7 @@ def _build_html(evaluations, shortlisted, rejected, job, cutoff, out_dir) -> str
 
 <h2>Candidate ranking</h2>
 <table>
-<tr><th>#</th><th>Candidate</th><th>Score</th><th>Exp</th><th>Req. skills</th>
+<tr><th>#</th><th>Candidate</th>{role_th}<th>Score</th><th>Exp</th><th>Req. skills</th>
 <th>Decision</th><th>Main reason</th></tr>
 {rows}
 </table>

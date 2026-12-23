@@ -1,0 +1,253 @@
+# Screening rubric for each open role.
+#
+# One entry per opening on the careers page, keyed by the posting's slug
+# (the last part of its URL). When this file has roles, every CV is matched
+# to a role and scored against that role's rubric. With no roles here, the
+# single `job` block in config.yaml is used for every CV.
+#
+# status:   draft    - written from the posting, not yet checked by HR (used, but flagged)
+#           approved - checked by HR
+#           closed   - opening closed; CVs are no longer matched to it
+# must_have_skills:  missing any of these is an automatic reject
+# required_skills:   drive 80% of the skills score; also includes the must-haves
+# preferred_skills:  drive the other 20%
+# signals:  phrases in a CV, file name or email subject that show the
+#           candidate is applying for this role (whole words, any case)
+# thresholds: per-role overrides of config.yaml thresholds
+#
+# Skill names must exist in src/skills_db.py. Edit here or in the dashboard
+# (Role rubrics tab).
+
+roles:
+  full_stack_developer:
+    title: Software Engineer – Backend & Platform
+    url: https://soket.ai/careers/jobs/full_stack_developer
+    status: draft
+    department: AI Infrastructure
+    seniority: mid
+    education_level: bachelor
+    fields_of_study: [computer science, software engineering, information technology, computer engineering]
+    min_years_experience: 3
+    preferred_years_experience: 4
+    must_have_skills: [rust]
+    required_skills: [rust, rest api, sql, system design]
+    preferred_skills: [go, python, node.js, typescript, redis, message queues, docker, kubernetes,
+                       ci/cd, monitoring, linux, security, aws, gcp, azure, grpc, react, next.js]
+    domain_keywords: [backend, microservices, distributed systems, api, platform, observability,
+                      event-driven, asynchronous]
+    signals: [backend engineer, backend developer, back-end, backend & platform, backend and platform,
+              platform engineer, full stack, full-stack, fullstack, rust developer, rust engineer,
+              software engineer]
+    thresholds:
+      min_years_experience: 2
+    notes: Posting says Rust is mandatory (2+ years in production), so a CV without Rust is rejected.
+
+  hpc_infrastructure_engineer:
+    title: HPC Infrastructure Engineer
+    url: https://soket.ai/careers/jobs/hpc_infrastructure_engineer
+    status: draft
+    department: AI Infrastructure
+    seniority: mid
+    education_level: bachelor
+    fields_of_study: [computer science, computer engineering, information technology, electronics, electrical]
+    min_years_experience: 2
+    preferred_years_experience: 5
+    must_have_skills: []
+    required_skills: [linux, slurm, gpu cluster management, bash]
+    preferred_skills: [hpc containers, kubernetes, parallel file systems, infiniband, monitoring, mpi,
+                       docker, ansible, python, distributed training, cuda]
+    domain_keywords: [gpu cluster, hpc, slurm, distributed, storage, networking, troubleshooting,
+                      scheduler, nvidia]
+    signals: [hpc, high performance computing, high-performance computing, hpc engineer,
+              infrastructure engineer, gpu cluster, gpu clusters, supercomputing, slurm,
+              systems administrator, cluster administrator]
+    thresholds:
+      min_years_experience: 1
+    notes: Posting asks for 2-5+ years; Slurm and GPU cluster tooling (nvidia-smi, DCGM) are the core.
+
+  data_curator_fm:
+    title: AI Data Curator - Foundation Models
+    url: https://soket.ai/careers/jobs/data_curator_fm
+    status: draft
+    department: Research
+    seniority: mid
+    education_level: bachelor
+    fields_of_study: [computer science, data science, artificial intelligence, computational linguistics,
+                      information science, linguistics]
+    min_years_experience: 1
+    preferred_years_experience: 3
+    must_have_skills: []
+    required_skills: [python, data curation]
+    preferred_skills: [annotation, deduplication, dataset tooling, web scraping, speech processing, spark,
+                       data analysis, nlp, git, vector search, llm evaluation, synthetic data]
+    domain_keywords: [dataset, corpus, annotation, data quality, curation, training data, multilingual,
+                      benchmark]
+    signals: [data curator, data curation, dataset curation, corpus, annotation, data labeling,
+              data labelling, dataset quality, training data]
+    thresholds:
+      min_years_experience: 0
+    notes: Posting gives no minimum years; 1 year is a starting point for HR to confirm.
+
+  ai_data_engineer_fm:
+    title: AI Data Engineer - Foundation Models
+    url: https://soket.ai/careers/jobs/ai_data_engineer_fm
+    status: draft
+    department: Research
+    seniority: mid
+    education_level: bachelor
+    fields_of_study: [computer science, software engineering, computer engineering, data science,
+                      information technology]
+    min_years_experience: 2
+    preferred_years_experience: 4
+    must_have_skills: []
+    required_skills: [python, etl, spark]
+    preferred_skills: [distributed data processing, dataset tooling, deduplication, data engineering,
+                       message queues, git, ci/cd, docker, kubernetes, c++, rust, go, java, typescript,
+                       synthetic data]
+    domain_keywords: [data pipeline, distributed, dataset, lineage, versioning, throughput, training data,
+                      reproducibility]
+    signals: [data engineer, data engineering, data pipeline, data pipelines, data platform,
+              data infrastructure, etl developer]
+    thresholds:
+      min_years_experience: 1
+    notes: Posting gives no minimum years; 2 is a starting point. Master's preferred but not required.
+
+  research_scientist_data_fm:
+    title: Research Scientist, Data - Foundation Models
+    url: https://soket.ai/careers/jobs/research_scientist_data_fm
+    status: draft
+    department: Research
+    seniority: senior
+    education_level: master
+    fields_of_study: [computer science, artificial intelligence, machine learning, data science,
+                      mathematics, statistics]
+    min_years_experience: 6
+    preferred_years_experience: 8
+    must_have_skills: []
+    required_skills: [python, deep learning, nlp]
+    preferred_skills: [synthetic data, llm post-training, llm evaluation, distributed training, llm inference,
+                       data curation, spark, distributed data processing, docker, kubernetes, mlops, git,
+                       ci/cd, c++, rust, go, research publications]
+    domain_keywords: [llm, synthetic data, post-training, dataset, evaluation, research, publication,
+                      data strategy]
+    signals: [research scientist, synthetic data, data-centric, post-training data, llm data,
+              data research]
+    thresholds:
+      min_years_experience: 4
+    notes: PhD preferred. Systems languages (C++, Rust, Go) are preferred, not required.
+
+  research_scientist_pretraining_fm:
+    title: Research Scientist, Pretraining - Foundation Models
+    url: https://soket.ai/careers/jobs/research_scientist_pretraining_fm
+    status: draft
+    department: Research
+    seniority: senior
+    education_level: master
+    fields_of_study: [computer science, artificial intelligence, machine learning, mathematics, statistics,
+                      physics]
+    min_years_experience: 7
+    preferred_years_experience: 9
+    must_have_skills: [megatron-lm]
+    required_skills: [python, deep learning, llm pretraining, megatron-lm]
+    preferred_skills: [distributed training, llm post-training, model architecture research,
+                       research publications, cuda, training optimization, llm evaluation, synthetic data,
+                       hpc, nlp, pytorch]
+    domain_keywords: [pretraining, scaling laws, transformer, training stability, mixture of experts,
+                      optimizer, publication, large-scale]
+    signals: [research scientist, pretraining, pre-training, foundation model research, scaling laws,
+              language model research, llm research]
+    thresholds:
+      min_years_experience: 5
+    notes: Posting says Megatron-LM experience is a must. PhD preferred.
+
+  ml_engineer_fm:
+    title: Machine Learning Engineer - Foundation Models
+    url: https://soket.ai/careers/jobs/ml_engineer_fm
+    status: draft
+    department: Research
+    seniority: mid
+    education_level: bachelor
+    fields_of_study: [computer science, artificial intelligence, machine learning, computer engineering,
+                      data science, mathematics]
+    min_years_experience: 3
+    preferred_years_experience: 5
+    must_have_skills: [megatron-lm]
+    required_skills: [python, deep learning, distributed training, megatron-lm]
+    preferred_skills: [training optimization, llm inference, cuda, gpu profiling, llm post-training,
+                       llm pretraining, mlops, hpc, slurm, llm evaluation, pytorch, c++]
+    domain_keywords: [distributed training, parallelism, pretraining, mixed precision, profiling, scaling,
+                      inference, training pipeline]
+    signals: [machine learning engineer, ml engineer, mle, deep learning engineer, ml systems engineer,
+              training infrastructure, ai engineer]
+    thresholds:
+      min_years_experience: 2
+    notes: Posting says Megatron-LM experience is a must.
+
+  kernel_engineer_fm:
+    title: Kernel Engineer - Foundation Models
+    url: https://soket.ai/careers/jobs/kernel_engineer_fm
+    status: draft
+    department: Research
+    seniority: mid
+    education_level: bachelor
+    fields_of_study: [computer science, computer engineering, electronics, electrical, mathematics]
+    min_years_experience: 3
+    preferred_years_experience: 5
+    must_have_skills: [cuda]
+    required_skills: [cuda, gpu kernel optimization, c++, gpu profiling]
+    preferred_skills: [triton, nvidia gpu libraries, quantization, llm inference, distributed training,
+                       deep learning, python, hpc]
+    domain_keywords: [kernel, gpu, ptx, tensor core, warp, memory hierarchy, latency, throughput,
+                      hopper, blackwell]
+    signals: [kernel engineer, gpu kernel, gpu kernels, cuda engineer, cuda developer, gpu programming,
+              gpu performance, performance engineer, cutlass, triton kernels]
+    thresholds:
+      min_years_experience: 2
+    notes: CUDA is the core of the role, so a CV without CUDA is rejected.
+
+  ai_solutions_partnerships_architect:
+    title: AI Solutions & Partnerships Architect
+    url: https://soket.ai/careers/jobs/ai_solutions_partnerships_architect
+    status: draft
+    department: Business
+    seniority: mid
+    education_level: bachelor
+    fields_of_study: [computer science, computer engineering, information technology, business administration]
+    min_years_experience: 3
+    preferred_years_experience: 5
+    must_have_skills: []
+    required_skills: [solution architecture, stakeholder management, partnerships]
+    preferred_skills: [go-to-market, government procurement, nlp, llm agents, aws, gcp, azure, communication,
+                       sales, negotiation, product management]
+    domain_keywords: [enterprise, government, partnership, stakeholder, b2b, saas, deployment, client,
+                      proposal]
+    signals: [solutions architect, solution architect, partnerships, partnership manager, partner manager,
+              pre-sales, presales, solutions engineer, customer engineer, business development,
+              go-to-market, alliances]
+    thresholds:
+      min_years_experience: 2
+    notes: Posting asks for 3-5 years in stakeholder management or GTM; the role is not an ML engineering job.
+
+  cybersecurity_agentic:
+    title: Agentic Cybersecurity Engineer - Foundation Models
+    url: https://soket.ai/careers/jobs/cybersecurity_agentic
+    status: draft
+    department: Research
+    seniority: mid
+    education_level: bachelor
+    fields_of_study: [computer science, cybersecurity, information security, information technology,
+                      computer engineering]
+    min_years_experience: 3
+    preferred_years_experience: 4
+    must_have_skills: []
+    required_skills: [security, python, bash]
+    preferred_skills: [offensive security, reverse engineering, vulnerability research, detection engineering,
+                       sandboxing, security frameworks, ctf, linux, docker, kubernetes, terraform, aws, gcp,
+                       azure, llm agents, c++, go, rust, javascript, java]
+    domain_keywords: [red team, pentest, vulnerability, exploit, cve, detection, ctf, threat, forensics]
+    signals: [cybersecurity, cyber security, security engineer, security researcher, security analyst,
+              infosec, penetration tester, penetration testing, pentester, red team, vulnerability research,
+              soc analyst, appsec, offensive security]
+    thresholds:
+      min_years_experience: 2
+    notes: Offensive or defensive security both count. Other languages only need to be readable, so they are preferred.
