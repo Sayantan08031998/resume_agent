@@ -437,20 +437,68 @@ aren't sent in plain text.
 
 ## How it works
 
+### 1. What happens to each CV
+
+Also as images to share: [docs/flowchart-cv.png](docs/flowchart-cv.png) and [docs/flowchart-hr.png](docs/flowchart-hr.png).
+
+```mermaid
+flowchart TD
+    A["📧 CV inbox<br/>(checked at every run)"] --> F{"Does the email<br/>carry a CV?"}
+    F -- "No: newsletter, invoice, reply…" --> X1["Skipped<br/>(never shown)"]
+    F -- "Not sure" --> R1["Held in the Upload tab:<br/>HR clicks 'It's a CV: screen it'"]
+    F -- "Yes" --> IN["CV folder (input/)"]
+    R1 --> IN
+    U["📁 Uploaded in the dashboard"] --> IN
+
+    IN --> P["Read the file<br/>(PDF, Word, text; OCR for scans)"]
+    P --> D{"Seen this CV<br/>before?"}
+    D -- "Same CV" --> X2["Skipped as a duplicate"]
+    D -- "New, or a newer version" --> ROLE{"Which role is it for?"}
+
+    ROLE -- "HR picked one" --> S
+    ROLE -- "Found in the email subject,<br/>file name or the CV" --> S
+    ROLE -- "Two roles fit equally" --> S2["Scored for both;<br/>best fit kept and flagged for HR"]
+    ROLE -- "No role found" --> H["⏳ ON HOLD"]
+    H --> ASK["HR clicks 'Ask which role'<br/>(email from the CV inbox)"]
+    ASK --> REP{"Candidate replies"}
+    REP -- "Names an open role" --> S
+    REP -- "Unclear" --> H
+    H -. "or HR sets the role" .-> S
+    S2 --> J
+
+    S["Score against that role's rubric:<br/>must-have and required skills,<br/>experience, education"] --> J["AI judge checks the evidence for each skill<br/>(Claude or GLM; simple rules if the AI is off or slow)"]
+    J --> DEC{"Must-haves met<br/>and score ≥ cutoff?"}
+    DEC -- "Yes" --> SL["✅ SHORTLIST<br/>copy + scorecard in output/shortlist"]
+    DEC -- "No" --> RJ["❌ REJECT<br/>copy + scorecard in output/rejected"]
+    SL --> DASH["📊 Dashboard results table"]
+    RJ --> DASH
 ```
- email inbox ─┐
- dashboard  ──┼─► input/ ─► parse ─► duplicate? ──yes──► skip
- folder     ──┘    (OCR if needed)      │ no
-                                        ▼
-             extract profile ─► pick the role ─► score ─► check evidence ─► self-audit
-                                   │                                          │
-                        no role found: hold for HR               hard rules pass and
-                                (ON_HOLD)                        score ≥ pass mark?
-                                                                  │ yes        │ no
-                                                                  ▼            ▼
-                                                              shortlist/   rejected/
-                                                                  └──► reports ──► emails
+
+### 2. What HR does next
+
+```mermaid
+flowchart LR
+    DASH["📊 Results table"] --> REV["HR reviews the scorecard"]
+    REV -- "Next stage" --> E1["✉ Next-stage email<br/>(with a booking link if set)"]
+    REV -- "Reject" --> E2["✉ Rejection email"]
+    E1 --> I["Interview"] --> O["Offer"] --> HI["Hired"]
+    E2 --> RJ["Rejected"]
 ```
+
+- **No email goes to a candidate unless HR sends it.** Automatic rejection emails are off.
+  Emails can be sent one at a time or in bulk, and their wording is set in the Settings tab.
+- **Every action is in the Activity tab**, and most can be undone.
+
+### 3. What runs in the background
+
+| When | What |
+|---|---|
+| Every 10 minutes | Checks for replies to "which role?" and screens those CVs |
+| Every day at 9:00 | Digest email to HR: new CVs, who needs a role, who's waiting at a stage, problems |
+| Every day | Empties the trash; with `retention.auto_delete` on, deletes CVs older than 180 days (never anyone at Interview, Offer or Hired) |
+| When something breaks | A red alert at the top of the dashboard (email, AI judge, inbox) |
+
+### The rules behind the score
 
 1. **Rules give the score.** The same resume and job always give the same rule score.
 2. **The evidence check** looks for proof of each skill. A skill used in work experience
