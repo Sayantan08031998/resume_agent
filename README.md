@@ -158,6 +158,30 @@ export LLM_MODEL=your-model-name
 - With an LLM on, resume text is sent to that provider.
 
 Optional limits: `LLM_MAX_TIMEOUT_S` (60 per call) and `LLM_TOTAL_BUDGET_S` (120 per run).
+Each provider has its own limits.
+
+#### Using Claude
+
+To have Claude judge the CVs, set `llm.provider: claude` in `config.yaml`, or
+`LLM_PROVIDER=claude` for one run. Then:
+
+1. Install the SDK: `pip install anthropic`.
+2. Sign in once with `ant auth login` (an Anthropic Console account, separate from
+   claude.ai), or set `ANTHROPIC_API_KEY`.
+
+If Claude fails or is too slow during a run, the provider in `llm.fallback` takes over
+(GLM by default; `none` goes straight to the rules). The dashboard alert tells you
+when that happens.
+
+- The model is `llm.claude_model` (default `claude-opus-5-5`, $4 / $20 per million
+  input / output tokens). `llm.claude_effort` is `low` by default. Use `medium` for more
+  careful judgments, at the cost of more time and money.
+- Replies must match a fixed JSON format, so they always parse.
+- If Claude declines a request on safety grounds, Anthropic's API retries it on
+  another Claude model (server-side fallback). Only if that also fails is the
+  request counted as a failure.
+- With Claude on, **resume text is sent to Anthropic**. Check that this is acceptable
+  under your privacy notice to candidates.
 
 ### 3. Email (optional)
 
@@ -168,9 +192,18 @@ Email turns on as soon as `email_config.json` exists with valid fields. Every `r
 2. email HR the shortlist
 3. email rejected candidates, **but only if you turn this on** (see below)
 
-It does **not** email candidates whose CV names no role. Those CVs are held and a draft
-question is written to `output/drafts/` for HR to send. To email them automatically
-instead (at most twice each), set `notifications.ask_candidate_for_role: true`.
+It does **not** email candidates whose CV names no role by itself. Those CVs are held,
+and HR can click **Ask which role** on them in the dashboard:
+
+- The question is sent from the CV inbox and lists the open roles, so the reply comes
+  back to the agent.
+- The server checks for replies every 10 minutes. When the reply names an open role,
+  the CV is screened against it. If the reply names no open role, the CV goes back to
+  HR with what the candidate wrote.
+- Each CV can be asked at most twice. A copy of the question is also written to
+  `output/drafts/`.
+
+To ask automatically instead, set `notifications.ask_candidate_for_role: true`.
 
 **Rejection emails are off.** `config.yaml` has `notifications.reject_emails: false`, so
 the agent never emails a candidate it rejects. Rejected CVs still go to `output/rejected/`
@@ -231,9 +264,12 @@ buttons, in the results table and in its scorecard:
 - It warns before sending when the choice goes against the agent's decision, when the
   role was flagged for review, or when a rejection is based on a draft rubric.
 - The table then shows "✉ Rejection sent" or "✉ Next stage sent" with the date.
-- Each candidate is emailed once. To email them again (for example, moving a rejected
+- Each CV is emailed once. To email about it again (for example, moving a rejected
   candidate forward), HR confirms in the dialog. Every email is kept in
   `output/.notified_candidates.json`.
+- "Already emailed" goes by CV, not by person. If someone was emailed about an earlier CV
+  and applies again, the buttons are back for the new CV, with a "⚠ emailed before"
+  warning saying what was sent and when.
 - The agent never sends an automatic rejection to someone HR has already emailed.
 - These buttons work whether `reject_emails` is on or off. That setting only controls the
   emails the agent sends by itself. They need `email_config.json` and an email address on
@@ -267,6 +303,21 @@ did what. `agent.py user add`, `user list` and `user remove` manage the accounts
 - A sign-in lasts 12 hours; restarting the server signs everyone out.
 - The server won't start until there is at least one account. On your own computer only,
   `python server.py --no-login` skips sign-in.
+- **Forgot password?** on the sign-in page emails a reset link from the `hr_outbox`
+  account in `email_config.json`.
+  - The link works once, for 30 minutes. Asking again cancels the previous link.
+  - Setting a new password signs that account out everywhere.
+  - The page gives the same answer whether or not the email has an account.
+  - Each address can ask 3 times an hour.
+  - Set `server.public_url` in `config.yaml` to the address people open the dashboard at,
+    for example `https://hr.yourcompany.com`. Links are built from it, never from the
+    browser's request, so a forged request can't point a link at another site. Without
+    it, links only work when the dashboard is opened on the server's own computer
+    (127.0.0.1); otherwise no link is sent and the dashboard shows an alert.
+  - Without email set up, an admin resets passwords with `agent.py user add EMAIL`.
+  - Only a hash of each link is kept, in `password_resets.json` (in `.gitignore`).
+  - After a reset, a confirmation email gives the email ID, the time and the sign-in
+    address. It never includes the password, since emails stay in mailboxes.
 
 **Results tab**
 
@@ -296,6 +347,42 @@ did what. `agent.py user add`, `user list` and `user remove` manage the accounts
 
 The same problem is counted, not repeated. Inbox and AI judge alerts clear themselves once
 things work again.
+
+**Settings tab**
+
+- **Email templates.** Set the wording of the rejection, next-stage and "which role?"
+  emails. Placeholders such as `{first_name}`, `{role}`, `{scheduling}` (the booking link
+  or "we'll contact you") and `{open_roles}` are filled in for each candidate.
+  - An unknown placeholder can't be saved, so a typo can't reach candidates.
+  - **Preview** shows the email with example values.
+  - **Go back to the default** restores the original wording.
+  - Every change can be undone from the Activity tab.
+  - HR can still edit each email before sending it.
+- **Daily digest.** One email a day, at or after `digest.hour`, listing:
+  - CVs from the last day
+  - shortlisted candidates nobody has emailed
+  - candidates who haven't answered "which role?"
+  - CVs that need a role
+  - candidates at Interview or Offer for more than `digest.stale_days`
+  - the dashboard's alerts
+
+  It goes to `digest.to`, or to `hr_outbox.to` in `email_config.json` when that's empty.
+  **Send it now** and **Show today's digest** are there for checking. It's sent once a day,
+  even across server restarts.
+- **Accounts** (admins only):
+  - Add people by emailing an invitation, where they choose their own password through a
+    link that works for 3 days, or by setting a temporary password.
+  - Make someone an admin, send them a reset link, or remove them. Removing someone signs
+    them out at once.
+  - You can't remove yourself, and there's always at least one admin.
+  - Accounts made with `agent.py user add` are admins.
+- **Clean up.**
+  - Lists old "which role?" questions that no longer lead anywhere: the CV is gone, was
+    already screened, or the question never went out.
+  - Lists files in the CV folder that may not be CVs. Files that are clearly not CVs are
+    ticked. Unsure or unreadable files are left unticked for you to decide.
+  - Ticked files go to the trash and can be restored from the Activity tab.
+  - A document that reads like a CV isn't listed: delete it from the Upload tab.
 
 **Activity tab** lists sign-ins, uploads, deletions, role changes, rubric and setting edits,
 stage changes, emails and exports, with who and when (`output/.audit_log.jsonl`). These can

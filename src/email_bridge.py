@@ -539,51 +539,21 @@ def email_ready() -> tuple[bool, str]:
 
 
 def candidate_email(kind: str, candidate: dict, role: str,
-                    automatic: bool = False, booking_url: str = "") -> dict:
-    """Default subject and body for a candidate status email.
+                    automatic: bool = False, booking_url: str = "",
+                    custom: Optional[dict] = None) -> dict:
+    """Subject and body for a candidate status email, from the editable templates.
 
     kind: "reject" (not moving forward) or "advance" (moved to the next stage).
-    Never reveals scores or skill-level feedback, only the decision.
+    custom: config.yaml's email_templates (HR's wording); empty uses the defaults.
+    The default wording never reveals scores or skill-level feedback.
     """
+    import email_templates as et
+
     if kind not in CANDIDATE_EMAIL_KINDS:
         raise ValueError(f"unknown email kind '{kind}'")
-    name = candidate.get("first_name") or (candidate.get("name") or "there").split()[0].title()
-    if kind == "reject":
-        subject = f"Update on your application — {role}"
-        body = (
-            f"Hi {name},\n\n"
-            f"Thank you for applying for the {role} position at Soket AI and for "
-            f"the time you put into your application.\n\n"
-            f"After careful review, we have decided not to move forward with your "
-            f"candidacy for this role at this time. This was a competitive process "
-            f"with many strong applicants, and unfortunately we cannot offer "
-            f"everyone a next round.\n\n"
-            f"We genuinely appreciate your interest in Soket AI and would encourage "
-            f"you to keep an eye on our careers page and apply for future openings "
-            f"that match your background: https://soket.ai/careers\n\n"
-            f"We wish you all the best in your search.\n\n"
-            f"Warm regards,\nThe Soket AI Recruiting Team\n"
-        )
-    else:
-        subject = f"Next steps for your application — {role}"
-        body = (
-            f"Hi {name},\n\n"
-            f"Thank you for applying for the {role} position at Soket AI.\n\n"
-            f"We enjoyed reading your application and are happy to let you know "
-            f"that you have moved to the next stage of our hiring process.\n\n"
-            + (f"Please pick a time for your next conversation with us here:\n"
-               f"{booking_url}\n\n"
-               f"If none of the times work for you, just reply to this email.\n\n"
-               if booking_url else
-               f"A member of our team will contact you shortly to schedule the next "
-               f"step. If there are dates or times that do not work for you, just "
-               f"reply to this email.\n\n") +
-            f"We look forward to speaking with you.\n\n"
-            f"Warm regards,\nThe Soket AI Recruiting Team\n"
-        )
-    if automatic:
-        body += "(this message was sent automatically)\n"
-    return {"subject": subject, "body": body}
+    values = {"first_name": et.first_name(candidate), "role": role,
+              "scheduling": et.scheduling(booking_url)}
+    return et.render(kind, values, custom, automatic=automatic)
 
 
 def send_candidate_email(to_addr: str, subject: str, body: str,
@@ -694,12 +664,12 @@ def check_bounces(known_addresses: set[str], since_days: int = 14) -> list[dict]
 
 
 def notify_candidate_rejection(candidate: dict, job_title: str,
-                               dry_run: bool = False) -> dict:
+                               dry_run: bool = False, custom: Optional[dict] = None) -> dict:
     """The automatic 'not moving forward' update (notifications.reject_emails)."""
     if not (candidate.get("email") or "").strip():
         return {"sent": False, "reason": "no email address on resume"}
     role = candidate.get("target_role") or job_title
-    mail = candidate_email("reject", candidate, role, automatic=True)
+    mail = candidate_email("reject", candidate, role, automatic=True, custom=custom)
     out = send_candidate_email(candidate["email"], mail["subject"], mail["body"],
                                dry_run=dry_run)
     if out.get("sent"):

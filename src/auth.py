@@ -31,6 +31,7 @@ SESSION_HOURS = 12
 MAX_FAILURES = 5            # failed logins from one address before a lockout
 LOCKOUT_SECONDS = 300
 COOKIE_NAME = "ra_session"
+RESET_MINUTES = 30          # how long a password-reset link works
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -64,7 +65,12 @@ def password_problem(password: str) -> Optional[str]:
 
 # ---------------------------------------------------------------------- users
 class Users:
-    """users.json: {email: {"name", "password", "created"}}."""
+    """users.json: {email: {"name", "password", "created", "admin"}}.
+
+    Admins manage accounts in the dashboard. Accounts made before admins
+    existed (no "admin" field) count as admins: they were all added by
+    whoever runs the server.
+    """
 
     def __init__(self, path: Path = USERS_PATH) -> None:
         self.path = Path(path)
@@ -84,13 +90,48 @@ class Users:
             pass
 
     def list(self) -> list[dict]:
-        return [{"email": e, "name": u.get("name", ""), "created": u.get("created", "")}
+        return [{"email": e, "name": u.get("name", ""), "created": u.get("created", ""),
+                 "admin": u.get("admin", True), "invited": bool(u.get("invited")),
+                 "added_by": u.get("added_by", "")}
                 for e, u in sorted(self._load().items())]
+
+    def get(self, email: str) -> Optional[dict]:
+        u = self._load().get((email or "").strip().lower())
+        return {**{k: v for k, v in u.items() if k != "password"}, "admin": u.get("admin", True)} if u else None
+
+    def is_admin(self, email: str) -> bool:
+        u = self._load().get((email or "").strip().lower())
+        return bool(u) and bool(u.get("admin", True))
+
+    def update(self, email: str, **fields) -> None:
+        """Change name or admin on an existing account."""
+        email = email.strip().lower()
+        data = self._load()
+        if email not in data:
+            raise KeyError(email)
+        for k in ("name", "admin"):
+            if k in fields:
+                data[email][k] = fields[k].strip() if k == "name" else bool(fields[k])
+        self._save(data)
+
+    def invite(self, email: str, name: str, admin: bool, by: str) -> None:
+        """An account with no usable password yet; the person sets one from a link."""
+        email = email.strip().lower()
+        if not _EMAIL_RE.match(email):
+            raise ValueError(f"'{email}' is not an email address")
+        data = self._load()
+        if email in data:
+            raise ValueError("there is already an account for this email")
+        data[email] = {"name": name.strip(), "password": "!invited",
+                       "created": time.strftime("%Y-%m-%d %H:%M:%S"),
+                       "admin": bool(admin), "invited": True, "added_by": by}
+        self._save(data)
 
     def exists(self) -> bool:
         return bool(self._load())
 
-    def add(self, email: str, password: str, name: str = "") -> None:
+    def add(self, email: str, password: str, name: str = "", admin: Optional[bool] = None,
+            added_by: str = "") -> None:
         email = email.strip().lower()
         if not _EMAIL_RE.match(email):
             raise ValueError(f"'{email}' is not an email address")
@@ -98,10 +139,33 @@ class Users:
         if problem:
             raise ValueError(problem)
         data = self._load()
-        data[email] = {"name": name.strip(), "password": hash_password(password),
-                       "created": data.get(email, {}).get("created")
-                       or time.strftime("%Y-%m-%d %H:%M:%S")}
+        old = data.get(email, {})
+        data[email] = {**{k: v for k, v in old.items() if k != "invited"},
+                       "name": name.strip() or old.get("name", ""),
+                       "password": hash_password(password),
+                       "created": old.get("created") or time.strftime("%Y-%m-%d %H:%M:%S")}
+        if admin is not None:
+            data[email]["admin"] = bool(admin)
+        if added_by and not old:
+            data[email]["added_by"] = added_by
         self._save(data)
+
+    def set_password(self, email: str, password: str) -> None:
+        """Change an existing account's password (keeps its name)."""
+        email = email.strip().lower()
+        problem = password_problem(password)
+        if problem:
+            raise ValueError(problem)
+        data = self._load()
+        if email not in data:
+            raise KeyError(email)
+        data[email]["password"] = hash_password(password)
+        data[email].pop("invited", None)
+        data[email]["password_changed"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        self._save(data)
+
+    def has(self, email: str) -> bool:
+        return (email or "").strip().lower() in self._load()
 
     def remove(self, email: str) -> bool:
         data = self._load()
@@ -170,3 +234,61 @@ class Sessions:
     def succeeded(self, addr: str) -> None:
         with self._lock:
             self._failures.pop(addr, None)
+
+
+# ------------------------------------------------------------- password reset
+def _token_hash(token: str) -> str:
+    return hashlib.sha256((token or "").encode()).hexdigest()
+
+
+class PasswordResets:
+    """Single-use password-reset links.
+
+    Only a SHA-256 hash of each token is stored (password_resets.json next to
+    users.json), so the file alone can't be used to reset anyone. A new link
+    cancels the previous one for that account; links expire after RESET_MINUTES.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self._lock = threading.Lock()
+
+    def _load(self) -> dict:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def _save(self, data: dict) -> None:
+        self.path.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        try:
+            self.path.chmod(0o600)
+        except OSError:
+            pass
+
+    def create(self, email: str, minutes: int = RESET_MINUTES) -> str:
+        email = email.strip().lower()
+        token = secrets.token_urlsafe(32)
+        now = time.time()
+        with self._lock:
+            data = {h: e for h, e in self._load().items()
+                    if e.get("expires", 0) > now and e.get("email") != email}
+            data[_token_hash(token)] = {"email": email, "expires": now + minutes * 60}
+            self._save(data)
+        return token
+
+    def check(self, token: str) -> Optional[str]:
+        """The account this link resets, or None if it is unknown or expired."""
+        e = self._load().get(_token_hash(token))
+        return e["email"] if e and e.get("expires", 0) > time.time() else None
+
+    def use(self, token: str) -> Optional[str]:
+        """Like check, but the link stops working."""
+        with self._lock:
+            data = self._load()
+            e = data.pop(_token_hash(token), None)
+            if e is None:
+                return None
+            self._save(data)
+        return e["email"] if e.get("expires", 0) > time.time() else None

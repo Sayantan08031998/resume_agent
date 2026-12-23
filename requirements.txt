@@ -10,3 +10,4 @@ openpyxl>=3.1        # Excel export
 # OCR for scanned PDFs (also needs the tesseract and poppler system packages)
 pytesseract>=0.3.10
 pdf2image>=1.17
+anthropic>=2.25  # only needed with llm.provider: claude

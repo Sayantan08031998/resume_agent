@@ -27,7 +27,7 @@ from job_sync import sync_config
 from parser import SUPPORTED_EXTENSIONS, ExtractionError, extract_text
 from dedup import DuplicateRegistry, content_hash_of
 from reasoner import HeuristicBrain, Judgment, LLMReasoner, ReviewFinding, get_reasoner
-from role_askback import PendingRoles, parse_role_from_reply, send_role_question
+from role_askback import PendingRoles, parse_role_from_reply, role_question, send_role_question
 from roles import RoleAssignments, RoleMatcher, open_roles, save_held_cvs
 from router import route, write_summary_report
 from scoring import evaluate
@@ -92,6 +92,21 @@ def record_notice(notices: dict, key: str, decision: str, file_name: str,
     return entry
 
 
+def notice_for_cv(notices: dict, key: str, file_name: str) -> tuple[Optional[dict], Optional[dict]]:
+    """(email sent for this CV, latest email sent for an earlier CV of the same person).
+
+    "Already emailed" goes by CV: a new application from someone who was
+    emailed before can be emailed again, with a warning.
+    """
+    prior = notices.get(key) if key else None
+    if not prior:
+        return None, None
+    entries = [{k: v for k, v in prior.items() if k != "history"}] + list(reversed(prior.get("history", [])))
+    this = next((e for e in entries if e.get("file") == file_name), None)
+    earlier = next((e for e in entries if e.get("file") != file_name), None)
+    return this, earlier
+
+
 def _notice_key(candidate: dict) -> str:
     return candidate_key(candidate)
 
@@ -103,7 +118,7 @@ class RunContext:
         self.cfg = cfg
         self.paths = paths
         self.dry_run = dry_run
-        self.reasoner = get_reasoner()
+        self.reasoner = get_reasoner(cfg)
         self.files: list[Path] = []
         self.hashes: dict[str, str] = {}          # file -> content hash
         self.superseded: list[dict] = []           # new CV replacing older one
@@ -249,17 +264,9 @@ def _role_question_draft(ctx: RunContext, file_name: str, cand) -> Optional[str]
     """Write the 'which role?' email as a draft for HR to send. Returns its path."""
     if ctx.dry_run or not cand.email:
         return None
-    titles = "\n".join(f"  • {r['title']}" for r in ctx.roles.values() if r["status"] != "closed")
-    body = (
-        f"To: {cand.email}\n"
-        f"Subject: Which position are you applying for? — Soket AI Careers\n\n"
-        f"Hi {cand.name if cand.name != 'Unknown' else 'there'},\n\n"
-        f"Thank you for sending us your resume ({file_name}).\n\n"
-        f"We couldn't tell from your resume which position you're applying for.\n"
-        f"Could you reply with the name of the role?\n\n"
-        f"Currently open positions:\n\n{titles}\n\n"
-        f"Thanks,\nThe Soket AI Recruiting Team\n"
-    )
+    open_list = [r for r in ctx.roles.values() if r["status"] != "closed"]
+    mail = role_question(cand.name, open_list, file_name, ctx.cfg.get("email_templates"))
+    body = f"To: {cand.email}\nSubject: {mail['subject']}\n\n{mail['body']}"
     drafts = ctx.paths["output_root"] / "drafts"
     drafts.mkdir(parents=True, exist_ok=True)
     path = drafts / f"ask_role_{Path(file_name).stem}.txt"
@@ -271,7 +278,9 @@ def _handle_roleless_cv(ctx: RunContext, file_name: str, cand) -> dict:
     """No role found in the CV: never guess. Either bind from the candidate's
     reply, or hold the CV for HR.
 
-      • we asked before and they replied with a role → bind to it
+      • we asked before (HR's "Ask which role" button, or automatically):
+        they replied with an open role → bind to it; replied with something
+        else → hold for HR with what they said; no reply yet → hold, waiting
       • notifications.ask_candidate_for_role is true (off by default), email
         works and they have an address → email them, hold until they reply
         (at most 2 asks)
@@ -283,16 +292,33 @@ def _handle_roleless_cv(ctx: RunContext, file_name: str, cand) -> dict:
     ask_count = (pending or {}).get("ask_count", 0)
     open_list = [r for r in ctx.roles.values() if r["status"] != "closed"]
 
-    # 1) only look for a reply if we actually asked (reading marks mail as seen)
-    if pending and cand.email and ctx.email_enabled and not ctx.dry_run:
-        reply = _find_role_reply(ctx, cand.email)
+    # 1) we asked (HR's button or automatically): read their reply
+    if pending and pending.get("sent") and not ctx.dry_run:
+        who = pending.get("email") or cand.email
+        reply = _find_role_reply(ctx, who, _asked_ts(pending)) if ctx.email_enabled else None
         if reply:
             parsed = parse_role_from_reply(reply["body"], open_list)
             if parsed["status"] == "matched":
                 ctx.pending_roles.resolve(h)
-                log.info("%s replied with role '%s' — binding", cand.email, parsed["title"])
+                if ctx.assignments is not None:   # keep the answer if the CV is screened again
+                    try:
+                        ctx.assignments.set(file_name, parsed["slug"])
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("could not save the role for %s: %s", file_name, exc)
+                log.info("%s replied with role '%s' — binding", who, parsed["title"])
                 return {"slug": parsed["slug"], "title": parsed["title"], "confidence": 1.0,
                         "evidence": f"candidate replied: {parsed['evidence']}"}
+            said = " ".join(reply["body"].split())[:160]
+            return _hold(ctx, file_name, "needs_role",
+                         f"the candidate replied but named no open role (\"{said}\") — assign a role",
+                         ask_count=ask_count, asked_at=pending.get("asked_at"),
+                         asked_by=pending.get("by", "agent"))
+        auto_again = (time.time() - _asked_ts(pending) > 7 * 86400) and ask_count < 2
+        if not (auto_again and ctx.cfg.get("notifications", {}).get("ask_candidate_for_role", False)):
+            return _hold(ctx, file_name, "ask_sent",
+                         f"asked {who} which role on {pending.get('asked_at', '?')[:10]}; "
+                         "waiting for their reply", ask_count=ask_count,
+                         asked_at=pending.get("asked_at"), asked_by=pending.get("by", "agent"))
 
     auto_ask = bool(ctx.cfg.get("notifications", {}).get("ask_candidate_for_role", False))
     if ask_count >= 2:
@@ -302,17 +328,19 @@ def _handle_roleless_cv(ctx: RunContext, file_name: str, cand) -> dict:
         if ctx.dry_run:
             return _hold(ctx, file_name, "ask_sent", "dry-run: would email the candidate for the role")
         try:
-            sent = send_role_question(cand.email, cand.name, open_list, file_ref=file_name)
+            sent = send_role_question(cand.email, cand.name, open_list, file_ref=file_name,
+                                      custom=ctx.cfg.get("email_templates"))
         except Exception as exc:  # noqa: BLE001 — a failed ask must not score vs a wrong role
             sent = {"sent": False, "error": str(exc)}
         if sent.get("sent") and ctx.pending_roles:
+            now = time.strftime("%Y-%m-%d %H:%M:%S")
             ctx.pending_roles.set_asked(h, {
                 "email": cand.email, "file": file_name, "ask_count": ask_count + 1,
-                "asked_at": time.strftime("%Y-%m-%d %H:%M:%S"), "sent": True,
+                "asked_at": now, "sent": True, "by": "agent",
             })
             return _hold(ctx, file_name, "ask_sent",
                          f"asked {cand.email} which role (ask #{ask_count + 1})",
-                         ask_count=ask_count + 1)
+                         ask_count=ask_count + 1, asked_at=now, asked_by="agent")
         draft = _role_question_draft(ctx, file_name, cand)
         return _hold(ctx, file_name, "needs_role",
                      f"no role in CV; could not email the candidate ({sent.get('error', 'smtp')})"
@@ -325,44 +353,22 @@ def _handle_roleless_cv(ctx: RunContext, file_name: str, cand) -> dict:
     return _hold(ctx, file_name, "needs_role", why, draft=draft)
 
 
-def _find_role_reply(ctx: RunContext, candidate_email: str) -> Optional[dict]:
+def _find_role_reply(ctx: RunContext, candidate_email: str, since_ts: float = 0.0) -> Optional[dict]:
     """Look for an inbox reply from this candidate answering the role question."""
     try:
-        import imaplib
-        from email import policy
-        from email.parser import BytesParser
-        from email_bridge import load_email_config, _provider_for, _decode_hdr
+        from role_askback import find_role_reply
 
-        cfg = load_email_config()
-        box = cfg["cv_inbox"]
-        imap_host, _, _ = _provider_for(box["email"])
-        mail = imaplib.IMAP4_SSL(imap_host)
-        mail.login(box["email"], box["password"])
-        mail.select("INBOX")
-        since = time.strftime("%d-%b-%Y", time.gmtime(time.time() - 14 * 86400))
-        typ, data = mail.search(None, f'(FROM "{candidate_email}" SINCE {since})')
-        out = None
-        for uid in data[0].split()[-5:]:
-            typ, md = mail.fetch(uid, "(RFC822)")
-            if not md or md[0] is None:
-                continue
-            msg = BytesParser(policy=policy.default).parsebytes(md[0][1])
-            body = ""
-            if msg.is_multipart():
-                for part in msg.walk():
-                    if part.get_content_type() == "text/plain":
-                        body += part.get_payload(decode=True).decode("utf-8", errors="replace")
-            else:
-                body = msg.get_payload(decode=True).decode("utf-8", errors="replace") or ""
-            subj = _decode_hdr(msg.get("subject", ""))
-            # replies to our question thread
-            if "which position" in subj.lower() or "re:" in subj.lower():
-                out = {"subject": subj, "body": body[:3000]}
-        mail.logout()
-        return out
+        return find_role_reply(candidate_email, since_ts)
     except Exception as exc:  # noqa: BLE001 — reply lookup must never block
         log.warning("role-reply lookup failed: %s", exc)
         return None
+
+
+def _asked_ts(pending: dict) -> float:
+    try:
+        return time.mktime(time.strptime(pending.get("asked_at", ""), "%Y-%m-%d %H:%M:%S"))
+    except (ValueError, TypeError):
+        return 0.0
 
 
 def _rubric_and_thresholds(ctx: RunContext, slug: Optional[str]) -> tuple[dict, dict]:
@@ -692,7 +698,8 @@ def t_notify_candidates(ctx: RunContext, dry_run: bool = False) -> dict:
             details.append(f"{cand['email'] or cand['name']}: already emailed "
                            f"({prior.get('decision', '?').lower()}) on {prior.get('at', '?')}")
             continue
-        out = notify_candidate_rejection(cand, cand["target_role"], dry_run=dry_run)
+        out = notify_candidate_rejection(cand, cand["target_role"], dry_run=dry_run,
+                                         custom=ctx.cfg.get("email_templates"))
         if out.get("sent"):
             sent += 1
             record_notice(notices, key, "REJECT", cand["file"], cand["target_role"],
@@ -997,7 +1004,7 @@ def run_agent(cfg: dict, paths: dict, dry_run: bool = False) -> dict:
     ctx._traj = traj   # reflector reads recent steps for trajectory context
 
     log.info("agent start: %s (reasoner: %s)", goal.description,
-             "LLM" if ctx.llm_mode else "heuristic")
+             f"LLM: {ctx.reasoner.provider}" if ctx.llm_mode else "heuristic")
 
     # ---- PLAN phase: email fetch → rubric sync → discovery, then plans ----
     if ctx.multi_role:
@@ -1007,7 +1014,7 @@ def run_agent(cfg: dict, paths: dict, dry_run: bool = False) -> dict:
     else:
         log.info("single-job mode: every CV is scored against '%s'", cfg["job"].get("title", ""))
     # ask-back state for role-less CVs (persists across runs)
-    ctx.pending_roles = PendingRoles(BASE_DIR / "output")
+    ctx.pending_roles = PendingRoles(ctx.paths["output_root"])
 
     pre_steps: list[PlanStep] = []
     if ctx.email_enabled:
@@ -1127,6 +1134,7 @@ def run_agent(cfg: dict, paths: dict, dry_run: bool = False) -> dict:
         "trajectory": traj.to_dict(),
         "results": _build_results(ctx),
         "llm_mode": ctx.llm_mode,
+        "llm_provider": ctx.reasoner.provider if ctx.llm_mode else "heuristic",
     }
 
     if dry_run:
@@ -1176,9 +1184,14 @@ def _run_health_alerts(ctx: RunContext) -> None:
     if isinstance(r, LLMReasoner) and r.enabled:
         why = getattr(r, "_deactivated_reason", None)
         if why:
-            raise_alert(root, "llm", f"The AI judge stopped during a run ({why}). Simpler "
-                        "rule-based checks were used for the remaining CVs, so their scores "
-                        "may be less accurate. Run the analysis again later.", key="llm")
+            if r.active is not None:
+                raise_alert(root, "llm", f"The AI judge changed provider during a run ({why}). "
+                            f"The remaining CVs were judged by {r.active.label}.",
+                            key="llm", level="warn")
+            else:
+                raise_alert(root, "llm", f"The AI judge stopped during a run ({why}). Simpler "
+                            "rule-based checks were used for the remaining CVs, so their scores "
+                            "may be less accurate. Run the analysis again later.", key="llm")
         elif r.calls_made:
             clear_alert(root, "llm")
     if ctx.email_enabled:
@@ -1226,6 +1239,9 @@ def _build_results(ctx: RunContext) -> list[dict]:
             "reasons": [info["note"]],
             "note": info["note"],
             "draft": info.get("draft"),
+            "content_hash": ctx.hashes.get(fname, ""),
+            "asked_role": ({"at": info.get("asked_at"), "by": info.get("asked_by"),
+                            "count": info.get("ask_count", 0)} if info.get("asked_at") else None),
         })
     for fname, ev in ctx.evaluations.items():
         cand = ev.candidate

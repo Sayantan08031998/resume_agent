@@ -44,6 +44,7 @@ import io
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -62,7 +63,8 @@ import alerts
 import audit
 import retention
 import stages
-from auth import COOKIE_NAME, SESSION_HOURS, Sessions, Users
+from auth import (COOKIE_NAME, RESET_MINUTES, SESSION_HOURS, PasswordResets, Sessions, Users,
+                  password_problem)
 from parser import SUPPORTED_EXTENSIONS, clean_filename
 from reporting import generate_visual_report
 from router import write_summary_report
@@ -82,11 +84,16 @@ app = FastAPI(title="Resume Analysis Agent", version=VERSION,
 # ------------------------------------------------------------------ login
 sessions = Sessions()
 LOGIN = {"required": True}          # --no-login turns it off (this computer only)
-OPEN_PATHS = {"/api/health", "/api/login", "/api/logout", "/api/me"}
+OPEN_PATHS = {"/api/health", "/api/login", "/api/logout", "/api/me",
+              "/api/password/forgot", "/api/password/reset/check", "/api/password/reset"}
 
 
 def users() -> Users:
     return Users(Path(os.environ.get("RESUME_AGENT_USERS", str(BASE_DIR / "users.json"))))
+
+
+def resets() -> PasswordResets:
+    return PasswordResets(users().path.with_name("password_resets.json"))
 
 
 def current_user(request: Request) -> str:
@@ -131,13 +138,533 @@ def logout(request: Request, response: Response) -> dict:
     return {"status": "signed out"}
 
 
+# ------------------------------------------------------------ accounts
+INVITE_HOURS = 72
+
+
+def _require_admin(request: Request) -> str:
+    user = current_user(request)
+    if LOGIN["required"] and not users().is_admin(user):
+        raise HTTPException(403, "only admins can manage accounts")
+    return user
+
+
+def _admins_left(store: Users, without: str) -> int:
+    return sum(1 for u in store.list() if u["admin"] and u["email"] != without)
+
+
+def _send_invite(email: str, name: str, by: str, link: str) -> None:
+    from email_bridge import send_candidate_email
+
+    hi = f"Hi {name.split()[0]}," if name.strip() else "Hi,"
+    body = (f"{hi}\n\n{by} has given you access to the Resume Agent dashboard, where the "
+            f"hiring team screens CVs.\n\n  Your email ID (your sign-in):  {email}\n\n"
+            f"To choose your password and sign in, open this link within {INVITE_HOURS // 24} "
+            f"days:\n\n{link}\n\nThe link works once. If you weren't expecting this, ignore "
+            f"this email.\n")
+    out = send_candidate_email(email, "You've been given access to the Resume Agent dashboard", body)
+    if not out.get("sent"):
+        alerts.raise_alert(output_root(), "sign-in", f"The invitation to {email} could not be sent: "
+                           f"{out.get('error') or out.get('reason')}", key=f"invite:{email}")
+
+
+@app.get("/api/users")
+def users_list(request: Request) -> dict:
+    _require_admin(request)
+    return {"users": users().list(), "you": current_user(request)}
+
+
+@app.post("/api/users")
+def users_add(payload: dict, request: Request) -> dict:
+    """Add an account. With a password: ready to use. Without: an emailed invitation
+    to choose one (needs email set up)."""
+    from email_bridge import email_ready
+
+    by = _require_admin(request)
+    store = users()
+    email = str(payload.get("email", "")).strip().lower()
+    name = str(payload.get("name", "")).strip()[:100]
+    admin = bool(payload.get("admin", False))
+    password = str(payload.get("password", ""))
+    if store.has(email):
+        raise HTTPException(409, "there is already an account for this email")
+    if password:
+        try:
+            store.add(email, password, name=name, admin=admin, added_by=by)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        how = "with a password set by the admin"
+    else:
+        ok, why = email_ready()
+        base = _public_url(request)
+        if not ok:
+            raise HTTPException(400, f"email isn't set up, so no invitation can be sent ({why}); "
+                                     "set a password for them instead")
+        if not base:
+            raise HTTPException(400, "set server.public_url in config.yaml so the invitation link "
+                                     "points to the dashboard, or set a password for them instead")
+        try:
+            store.invite(email, name, admin, by)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        link = f"{base}/#reset={resets().create(email, minutes=INVITE_HOURS * 60)}"
+        threading.Thread(target=_send_invite, args=(email, name, by, link), daemon=True).start()
+        how = "and emailed an invitation"
+    audit.record(output_root(), by, "account", email,
+                 f"added {'an admin' if admin else 'an'} account for {email} {how}")
+    return {"status": "added", "user": store.get(email), "invited": not password}
+
+
+@app.put("/api/users/{email}")
+def users_update(email: str, payload: dict, request: Request) -> dict:
+    by = _require_admin(request)
+    store = users()
+    email = email.strip().lower()
+    if not store.has(email):
+        raise HTTPException(404, "no such account")
+    changes = {}
+    if "name" in payload:
+        changes["name"] = str(payload["name"])[:100]
+    if "admin" in payload:
+        changes["admin"] = bool(payload["admin"])
+        if not changes["admin"] and _admins_left(store, email) == 0:
+            raise HTTPException(400, "there must be at least one admin")
+    store.update(email, **changes)
+    if "admin" in changes:
+        audit.record(output_root(), by, "account", email,
+                     f"{'made' if changes['admin'] else 'removed'} {email} {'an admin' if changes['admin'] else 'as admin'}")
+    return {"status": "saved", "user": store.get(email)}
+
+
+@app.delete("/api/users/{email}")
+def users_remove(email: str, request: Request) -> dict:
+    by = _require_admin(request)
+    store = users()
+    email = email.strip().lower()
+    if email == by:
+        raise HTTPException(400, "you can't remove your own account")
+    if not store.has(email):
+        raise HTTPException(404, "no such account")
+    if store.is_admin(email) and _admins_left(store, email) == 0:
+        raise HTTPException(400, "there must be at least one admin")
+    store.remove(email)
+    sessions.drop_user(email)
+    audit.record(output_root(), by, "account", email, f"removed the account for {email}")
+    return {"status": "removed"}
+
+
+@app.post("/api/users/{email}/send-reset")
+def users_send_reset(email: str, request: Request) -> dict:
+    """An admin emails someone a link to choose a new password."""
+    from email_bridge import email_ready
+
+    by = _require_admin(request)
+    email = email.strip().lower()
+    if not users().has(email):
+        raise HTTPException(404, "no such account")
+    ok, why = email_ready()
+    base = _public_url(request)
+    if not ok or not base:
+        raise HTTPException(400, why if not ok else "set server.public_url in config.yaml first")
+    invited = (users().get(email) or {}).get("invited")
+    link = f"{base}/#reset={resets().create(email, minutes=INVITE_HOURS * 60 if invited else RESET_MINUTES)}"
+    if invited:
+        target, args = _send_invite, (email, (users().get(email) or {}).get("name", ""), by, link)
+    else:
+        target, args = _send_reset_email, (email, link)
+    threading.Thread(target=target, args=args, daemon=True).start()
+    audit.record(output_root(), by, "account", email,
+                 f"sent {email} {'a new invitation' if invited else 'a password-reset link'}")
+    return {"status": "sent"}
+
+
+# ------------------------------------------------------------ email templates
+@app.get("/api/email-templates")
+def templates_get() -> dict:
+    import email_templates as et
+
+    return {"templates": et.templates(load_config().get("email_templates")),
+            "kinds": et.KINDS, "placeholders": et.PLACEHOLDERS}
+
+
+@app.put("/api/email-templates")
+def templates_put(payload: dict, request: Request) -> dict:
+    """Save one template ({kind, subject, body}), or go back to the default ({kind, reset: true})."""
+    import email_templates as et
+
+    kind = str(payload.get("kind", ""))
+    if kind not in et.KINDS:
+        raise HTTPException(400, f"unknown email '{kind}'")
+    cfg = load_config()
+    before = {"email_templates": dict(cfg.get("email_templates") or {})}
+    saved = dict(cfg.get("email_templates") or {})
+    if payload.get("reset"):
+        saved.pop(kind, None)
+        what = "went back to the default wording"
+    else:
+        subject = str(payload.get("subject", "")).strip()
+        body = str(payload.get("body", "")).replace("\r\n", "\n").strip() + "\n"
+        problem = et.problem(kind, subject, body)
+        if problem:
+            raise HTTPException(400, problem)
+        saved[kind] = {"subject": subject, "body": body}
+        what = "changed the wording"
+    cfg["email_templates"] = saved
+    save_config(cfg)
+    audit.record(output_root(), current_user(request), "config", "email templates",
+                 f"{what} of the '{et.KINDS[kind]}' email", undo={"type": "config", "prev": before})
+    return {"status": "saved", "templates": et.templates(saved)}
+
+
+@app.post("/api/email-templates/preview")
+def templates_preview(payload: dict) -> dict:
+    """The email as a candidate would get it, with example values."""
+    import email_templates as et
+
+    kind = str(payload.get("kind", ""))
+    subject = str(payload.get("subject", ""))
+    body = str(payload.get("body", ""))
+    problem = et.problem(kind, subject, body)
+    if problem:
+        return {"problem": problem}
+    values = {"first_name": "Priya", "role": "Kernel Engineer - Foundation Models",
+              "scheduling": et.scheduling("https://calendly.com/your-team/interview"),
+              "cv_file": "Priya_Sharma_Resume.pdf",
+              "open_roles": "  • Kernel Engineer - Foundation Models\n  • HPC Infrastructure Engineer"}
+    return {"subject": " ".join(et.fill(subject, values).split()), "body": et.fill(body, values)}
+
+
+# ------------------------------------------------------------ daily digest
+def _digest_recipients(st: dict) -> list[str]:
+    from email_bridge import load_email_config
+
+    raw = st["to"]
+    if not raw:
+        try:
+            raw = load_email_config()["hr_outbox"].get("to", "")
+        except Exception:  # noqa: BLE001
+            raw = ""
+    return [a.strip() for a in str(raw).replace(";", ",").split(",") if "@" in a]
+
+
+def _digest_build(request: Optional[Request] = None) -> dict:
+    import digest
+
+    cfg = load_config()
+    base = _public_url(request) if request is not None else \
+        str((cfg.get("server") or {}).get("public_url") or "").rstrip("/")
+    return digest.build(cfg, output_root(), input_dir(cfg), _with_notices(state.last_results),
+                        public_url=base or "")
+
+
+def _digest_send(by: str, request: Optional[Request] = None) -> dict:
+    import digest
+    from email_bridge import email_ready, send_candidate_emails
+
+    ok, why = email_ready()
+    if not ok:
+        raise HTTPException(400, why)
+    st = digest.settings(load_config())
+    to = _digest_recipients(st)
+    if not to:
+        raise HTTPException(400, "no one to send it to: set the digest's recipients")
+    d = _digest_build(request)
+    results = send_candidate_emails([(a, d["subject"], d["body"]) for a in to])
+    sent = [a for a, r in zip(to, results) if r.get("sent")]
+    if not sent:
+        why = results[0].get("error") or results[0].get("reason")
+        alerts.raise_alert(output_root(), "email", f"The daily digest could not be sent: {why}", key="digest")
+        raise HTTPException(502, f"digest not sent: {why}")
+    alerts.clear(output_root(), "digest")
+    digest.mark_sent(output_root(), ", ".join(sent), by)
+    log.info("daily digest sent to %s", ", ".join(sent))
+    return {"status": "sent", "to": sent, "subject": d["subject"]}
+
+
+@app.get("/api/digest")
+def digest_get(request: Request) -> dict:
+    import digest
+
+    st = digest.settings(load_config())
+    return {"settings": st, "recipients": _digest_recipients(st),
+            "last_sent": digest.last_sent(output_root()), "preview": _digest_build(request)}
+
+
+@app.put("/api/digest")
+def digest_put(payload: dict, request: Request) -> dict:
+    import digest
+
+    cfg = load_config()
+    before = {"digest": dict(cfg.get("digest") or {})}
+    new = {**digest.settings(cfg), **{k: payload[k] for k in ("enabled", "hour", "stale_days", "to") if k in payload}}
+    for a in [x.strip() for x in str(new["to"]).replace(";", ",").split(",") if x.strip()]:
+        if not re.fullmatch(r"[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+", a):
+            raise HTTPException(400, f"'{a}' is not an email address")
+    cfg["digest"] = digest.settings({"digest": new})
+    save_config(cfg)
+    audit.record(output_root(), current_user(request), "config", "daily digest",
+                 "changed the daily digest settings", undo={"type": "config", "prev": before})
+    return {"status": "saved", "settings": cfg["digest"]}
+
+
+@app.post("/api/digest/send")
+def digest_send_now(request: Request) -> dict:
+    user = current_user(request)
+    out = _digest_send(user, request)
+    audit.record(output_root(), user, "email", "daily digest", f"sent the daily digest to {', '.join(out['to'])}")
+    return out
+
+
+def _digest_loop() -> None:
+    """Send the digest once a day, at or after digest.hour."""
+    import digest
+    from email_bridge import email_ready
+
+    while True:
+        time.sleep(600)
+        try:
+            if digest.due(load_config(), output_root()) and email_ready()[0]:
+                _digest_send("system (daily digest)")
+        except HTTPException as exc:
+            log.warning("daily digest not sent: %s", exc.detail)
+        except Exception as exc:  # noqa: BLE001 — never kill the thread
+            log.warning("daily digest failed: %s", exc)
+
+
+# ------------------------------------------------------------ clean-up
+def _stale_questions(rows: list[dict]) -> list[dict]:
+    """"Which role?" questions that no longer lead anywhere."""
+    from role_askback import PendingRoles
+
+    by_file = {r.get("file"): r for r in rows}
+    inp = input_dir()
+    out = []
+    for h, p in PendingRoles(output_root()).all_pending().items():
+        f = p.get("file", "")
+        row = by_file.get(f)
+        if not (inp / f).is_file():
+            why = "the CV is no longer here"
+        elif not p.get("sent"):
+            why = "never sent (no email address)"
+        elif row and row.get("decision") != "ON_HOLD":
+            why = f"already screened ({row.get('decision', '').lower()})"
+        elif not row and retention.routed_copies(output_root(), f):
+            why = "already screened"
+        elif row and row.get("content_hash") and row["content_hash"] != h:
+            why = "asked about an older version of this CV"
+        else:
+            continue
+        out.append({"id": h, "file": f, "email": p.get("email", ""), "asked_at": p.get("asked_at", ""),
+                    "reason": why})
+    return out
+
+
+def _not_cvs(rows: list[dict]) -> list[dict]:
+    """Files in the CV folder that may not be CVs.
+
+    verdict "not_cv": the text clearly isn't a CV (offered ticked);
+    "unsure" or "unreadable": HR decides (offered unticked).
+    """
+    from mail_filter import looks_like_cv
+    from parser import extract_text
+
+    by_file = {r.get("file"): r for r in rows}
+    out = []
+    for f in sorted(input_dir().iterdir()):
+        if not f.is_file() or f.suffix.lower() not in SUPPORTED_EXTENSIONS:
+            continue
+        row = by_file.get(f.name, {})
+        if row.get("decision") == "SHORTLIST" or stages.get_stage(output_root(), stages.candidate_key(row)) in stages.ACTIVE:
+            continue          # never offer to remove someone HR is moving forward
+        try:
+            check = looks_like_cv(extract_text(f))
+            verdict, reasons = check.verdict, check.reasons
+        except Exception:  # noqa: BLE001 — encrypted or damaged files
+            verdict, reasons = "unreadable", ["no text could be read (password-protected or damaged?)"]
+        if verdict != "cv":
+            out.append({"file": f.name, "verdict": verdict, "reasons": reasons,
+                        "decision": row.get("decision", ""),
+                        "arrived": time.strftime("%Y-%m-%d", time.localtime(f.stat().st_mtime))})
+    return out
+
+
+@app.get("/api/cleanup")
+def cleanup_list() -> dict:
+    rows = _with_notices(state.last_results)
+    return {"questions": _stale_questions(rows), "not_cvs": _not_cvs(rows)}
+
+
+@app.post("/api/cleanup")
+def cleanup_apply(payload: dict, request: Request) -> dict:
+    """Remove the chosen stale questions, and move the chosen non-CV files to the trash."""
+    from dedup import DuplicateRegistry
+    from role_askback import PendingRoles
+
+    if _analysis_state.get("running"):
+        raise HTTPException(409, "a screening run is in progress; try again when it finishes")
+    user = current_user(request)
+    root = output_root()
+    rows = _with_notices(state.last_results)
+    want_q = set(payload.get("questions") or [])
+    want_f = set(payload.get("files") or [])
+    stale = {q["id"]: q for q in _stale_questions(rows)}
+    pending = PendingRoles(root)
+    removed_q = [stale[h] for h in want_q if h in stale and pending.resolve(h)]
+    if removed_q:
+        audit.record(root, user, "cleanup", f"{len(removed_q)} question(s)",
+                     f"removed {len(removed_q)} old \"which role?\" question(s): "
+                     + ", ".join(q["file"] for q in removed_q)[:400])
+    allowed = {x["file"] for x in _not_cvs(rows)} if want_f else set()
+    trashed = []
+    registry = DuplicateRegistry(root)
+    for name in sorted(want_f & allowed):
+        src = input_dir() / name
+        moved = retention.to_trash(root, src)
+        for f in retention.routed_copies(root, name):
+            f.unlink(missing_ok=True)
+        registry.forget_file(name)       # a restored file is screened again
+        audit.record(root, user, "delete", name, f"moved {name} to the trash (not a CV)",
+                     undo={"type": "restore", "trashed": moved})
+        trashed.append(name)
+    if trashed:
+        _publish_results([])
+    return {"questions_removed": len(removed_q), "files_trashed": trashed}
+
+
+# ------------------------------------------------------------ forgot password
+_reset_requests: dict[str, list[float]] = {}
+_reset_lock = threading.Lock()
+FORGOT_GENERIC = ("If an account exists for that email, a reset link is on its way. "
+                  f"It works once, for {RESET_MINUTES} minutes. Nothing arrived? "
+                  "Ask whoever runs the server.")
+
+
+def _too_many(key: str, limit: int, window_s: int) -> bool:
+    now = time.time()
+    with _reset_lock:
+        recent = [t for t in _reset_requests.get(key, []) if t > now - window_s]
+        too_many = len(recent) >= limit
+        if not too_many:
+            recent.append(now)
+        _reset_requests[key] = recent
+    return too_many
+
+
+def _public_url(request: Request) -> Optional[str]:
+    """The dashboard address for links in emails.
+
+    Taken from server.public_url, never from the request's Host header (which
+    a stranger could set to their own site), except on this computer.
+    """
+    url = str((load_config().get("server") or {}).get("public_url") or "").strip().rstrip("/")
+    if url:
+        return url
+    if request.url.hostname in ("127.0.0.1", "localhost", "::1"):
+        return str(request.base_url).rstrip("/")
+    return None
+
+
+def _send_reset_email(email: str, link: str) -> None:
+    from email_bridge import send_candidate_email
+
+    body = (f"Hi,\n\nSomeone asked to reset the password for your Resume Agent account "
+            f"({email}).\n\nTo choose a new password, open this link within {RESET_MINUTES} "
+            f"minutes:\n\n{link}\n\nThe link works once. If you didn't ask for this, ignore "
+            f"this email: your password stays the same.\n")
+    out = send_candidate_email(email, "Reset your Resume Agent password", body)
+    if not out.get("sent"):
+        log.warning("password-reset email to %s failed: %s", email, out.get("error") or out.get("reason"))
+        alerts.raise_alert(output_root(), "sign-in", "A password-reset email could not be sent: "
+                           f"{out.get('error') or out.get('reason')}", key="reset-email")
+
+
+def _send_changed_email(email: str, when: str, base: Optional[str]) -> None:
+    from email_bridge import send_candidate_email
+
+    body = (f"Hi,\n\nThe password for your Resume Agent account was changed.\n\n"
+            f"  Email ID (your sign-in):  {email}\n"
+            f"  Changed at:               {when}\n"
+            + (f"  Sign in at:               {base}/\n" if base else "")
+            + "\nFor your security, this email does not include the password.\n\n"
+            "If you didn't change it, ask whoever runs the dashboard to reset your account "
+            "right away.\n")
+    out = send_candidate_email(email, "Your Resume Agent password was changed", body)
+    if not out.get("sent"):
+        log.warning("password-changed email to %s failed: %s", email, out.get("error") or out.get("reason"))
+
+
+@app.post("/api/password/forgot")
+def forgot_password(payload: dict, request: Request) -> dict:
+    """Email a reset link. The answer is the same whether or not the account exists."""
+    from email_bridge import email_ready
+
+    email = str(payload.get("email", "")).strip().lower()[:200]
+    addr = request.client.host if request.client else "?"
+    if _too_many(f"ip:{addr}", 5, 900) or _too_many(f"email:{email}", 3, 3600):
+        raise HTTPException(429, "too many reset requests; try again later")
+    if not email or not users().has(email):
+        return {"message": FORGOT_GENERIC}
+    ok, why = email_ready()
+    base = _public_url(request)
+    if not ok or not base:
+        problem = why if not ok else ("set server.public_url in config.yaml to the dashboard's "
+                                      "address, so reset links point to it")
+        log.warning("password reset for %s not sent: %s", email, problem)
+        alerts.raise_alert(output_root(), "sign-in", f"Someone asked for a password reset but no "
+                           f"link could be sent: {problem}", key="reset-email")
+        return {"message": FORGOT_GENERIC}
+    link = f"{base}/#reset={resets().create(email)}"
+    # send in the background: the reply time must not show whether the account exists
+    threading.Thread(target=_send_reset_email, args=(email, link), daemon=True).start()
+    audit.record(output_root(), email, "password", email, "asked for a password-reset link")
+    return {"message": FORGOT_GENERIC}
+
+
+@app.post("/api/password/reset/check")
+def reset_check(payload: dict) -> dict:
+    email = resets().check(str(payload.get("token", "")))
+    if not email:
+        raise HTTPException(400, "this reset link has expired or was already used; ask for a new one")
+    return {"email": email}
+
+
+@app.post("/api/password/reset")
+def reset_password(payload: dict, request: Request) -> dict:
+    """Set a new password with a reset link; signs that account out everywhere."""
+    addr = request.client.host if request.client else "?"
+    if sessions.locked_out(f"reset:{addr}"):
+        raise HTTPException(429, "too many attempts; try again later")
+    password = str(payload.get("password", ""))
+    problem = password_problem(password)
+    if problem:
+        raise HTTPException(400, problem)
+    token = str(payload.get("token", ""))
+    email = resets().use(token)
+    if not email:
+        sessions.failed(f"reset:{addr}")
+        raise HTTPException(400, "this reset link has expired or was already used; ask for a new one")
+    try:
+        users().set_password(email, password)
+    except KeyError:
+        raise HTTPException(400, "this account no longer exists")
+    sessions.drop_user(email)
+    audit.record(output_root(), email, "password", email, "reset the password with an emailed link")
+    from email_bridge import email_ready
+    if email_ready()[0]:
+        threading.Thread(target=_send_changed_email, daemon=True,
+                         args=(email, time.strftime("%Y-%m-%d %H:%M:%S"), _public_url(request))).start()
+    log.info("password reset for %s", email)
+    return {"status": "changed", "email": email}
+
+
 @app.get("/api/me")
 def me(request: Request) -> dict:
     if not LOGIN["required"]:
         return {"email": "local", "name": "", "login_required": False}
     if request.state.user is None:
         raise HTTPException(401, "please sign in")
-    return {**{k: request.state.user[k] for k in ("email", "name")}, "login_required": True}
+    return {**{k: request.state.user[k] for k in ("email", "name")}, "login_required": True,
+            "admin": users().is_admin(request.state.user["email"])}
 
 
 # ------------------------------------------------------------------ state
@@ -625,7 +1152,7 @@ def _row_by_id(cid: str) -> dict:
 
 def _with_notices(rows: list[dict]) -> list[dict]:
     """Add 'emailed' ({decision, at, by, role}) and 'stage' to each row."""
-    from screening_agent import _load_notices
+    from screening_agent import _load_notices, notice_for_cv
 
     root = output_root()
     notices = _load_notices(root)
@@ -633,12 +1160,26 @@ def _with_notices(rows: list[dict]) -> list[dict]:
     out = []
     for r in rows:
         key = stages.candidate_key(r) if r.get("decision") != "ERROR" else ""
-        prior = notices.get(key) if key else None
+        this, earlier = notice_for_cv(notices, key, r.get("file", ""))
         extra = {"stage": all_st.get(key, {}).get("stage", "screening") if key else "screening"}
-        if prior:
-            extra["emailed"] = {k: prior.get(k) for k in ("decision", "at", "by", "role")}
+        if this:
+            extra["emailed"] = _notice_view(this)
+        if earlier:
+            extra["emailed_before"] = _notice_view(earlier)
         out.append({**r, **extra})
     return out
+
+
+def _notice_view(entry: dict) -> dict:
+    return {k: entry.get(k) for k in ("decision", "at", "by", "role", "file")}
+
+
+def _earlier_warning(earlier: Optional[dict]) -> Optional[str]:
+    if not earlier:
+        return None
+    what = {"ADVANCE": "a next-stage email", "REJECT": "a rejection"}.get(earlier.get("decision"), "an email")
+    return (f"this person was sent {what} on {(earlier.get('at') or '?')[:10]} for an earlier CV "
+            f"({earlier.get('file') or 'unknown file'})")
 
 
 def _booking_url(row: dict) -> str:
@@ -687,16 +1228,19 @@ def _email_problems(row: dict, kind: str) -> tuple[list[str], list[str]]:
 def email_preview(cid: str, kind: str) -> dict:
     """The email HR is about to send: address, subject, body, and anything to check first."""
     from email_bridge import candidate_email
-    from screening_agent import _load_notices, _notice_key
+    from screening_agent import _load_notices, _notice_key, notice_for_cv
 
     if kind not in EMAIL_KINDS:
         raise HTTPException(400, "kind must be 'reject' or 'advance'")
     row = _row_by_id(cid)
     role = row.get("target_role") or load_config().get("job", {}).get("title", "open role")
     blocking, warnings = _email_problems(row, kind)
-    prior = _load_notices(output_root()).get(_notice_key(row))
+    prior, earlier = notice_for_cv(_load_notices(output_root()), _notice_key(row), row.get("file", ""))
+    if _earlier_warning(earlier):
+        warnings = [_earlier_warning(earlier)] + warnings
     return {"kind": kind, "to": row.get("email", ""), "name": row.get("name", ""), "role": role,
-            **candidate_email(kind, row, role, booking_url=_booking_url(row)),
+            **candidate_email(kind, row, role, booking_url=_booking_url(row),
+                              custom=load_config().get("email_templates")),
             "can_send": not blocking, "blocking": blocking, "warnings": warnings,
             "already": {k: prior.get(k) for k in ("decision", "at", "by")} if prior else None}
 
@@ -711,7 +1255,8 @@ def email_send(cid: str, payload: dict, request: Request) -> dict:
     controls the emails the agent sends by itself.
     """
     from email_bridge import send_candidate_email
-    from screening_agent import _load_notices, _notice_key, _save_notices, record_notice
+    from screening_agent import (_load_notices, _notice_key, _save_notices, notice_for_cv,
+                                 record_notice)
 
     kind = str(payload.get("kind", ""))
     if kind not in EMAIL_KINDS:
@@ -734,7 +1279,7 @@ def email_send(cid: str, payload: dict, request: Request) -> dict:
         raise HTTPException(409, "another email is being sent; try again")
     try:
         notices = _load_notices(root)
-        prior = notices.get(key)
+        prior, _ = notice_for_cv(notices, key, row.get("file", ""))
         if prior and not payload.get("resend"):
             raise HTTPException(409, f"already emailed ({prior.get('decision', '?').lower()}) "
                                      f"on {prior.get('at', '?')}")
@@ -802,13 +1347,110 @@ def inbox_accept(uid: str, request: Request) -> dict:
 
 
 # ------------------------------------------------------------- bulk email
+@app.post("/api/candidates/{cid}/ask-role")
+def ask_role(cid: str, request: Request) -> dict:
+    """Email a held candidate "which position are you applying for?".
+
+    Sent from the CV inbox, so their reply comes back to the agent: the reply
+    check finds it, and the CV is screened against the role they name.
+    """
+    from email_bridge import email_ready
+    from role_askback import MAX_ASKS, PendingRoles, send_role_question
+    from roles import open_roles
+
+    row = _row_by_id(cid)
+    if row.get("decision") != "ON_HOLD":
+        raise HTTPException(400, "only CVs on hold without a role can be asked")
+    to = (row.get("email") or "").strip()
+    if not to:
+        raise HTTPException(400, "there is no email address on this CV")
+    h = row.get("content_hash") or ""
+    if not h:
+        raise HTTPException(400, "analyse the CVs again first, then ask")
+    ok, why = email_ready()
+    if not ok:
+        raise HTTPException(400, why)
+    jobs = list(open_roles().values())
+    if not jobs:
+        raise HTTPException(400, "no roles are open, so there is nothing to ask about")
+    root = output_root()
+    user = current_user(request)
+    if not _email_lock.acquire(timeout=60):
+        raise HTTPException(409, "another email is being sent; try again")
+    try:
+        pending = PendingRoles(root)
+        prior = pending.get(h) or {}
+        count = int(prior.get("ask_count", 0))
+        if count >= MAX_ASKS:
+            raise HTTPException(409, f"already asked {count} times; assign a role yourself")
+        out = send_role_question(to, row.get("name") if row.get("name") != "Unknown" else "",
+                                 jobs, file_ref=row.get("file", ""), automatic=False,
+                                 custom=load_config().get("email_templates"))
+        if not out.get("sent"):
+            alerts.raise_alert(root, "email", f"The role question to {to} failed: {out.get('error')}",
+                               key="email:hr-send")
+            raise HTTPException(502, f"email not sent: {out.get('error')}")
+        alerts.clear(root, "email:hr-send")
+        now = time.strftime("%Y-%m-%d %H:%M:%S")
+        pending.set_asked(h, {"email": to, "file": row.get("file", ""), "ask_count": count + 1,
+                              "asked_at": now, "sent": True, "by": user})
+    finally:
+        _email_lock.release()
+    asked = {"at": now, "by": user, "count": count + 1}
+    note = f"asked {to} which role on {now[:10]}; waiting for their reply"
+    for r in state.last_results:
+        if r.get("id") == cid:
+            r.update(hold_kind="ask_sent", note=note, reasons=[note], asked_role=asked)
+    audit.record(root, user, "email", row.get("file", ""),
+                 f"asked {row.get('name', '')} which role they are applying for")
+    log.info("HR asked %s which role (%s)", row.get("file"), user)
+    return {"status": "sent", "to": to, "asked_role": asked, "note": note}
+
+
+REPLY_CHECK_MINUTES = 10
+
+
+def _reply_watch() -> None:
+    """Every few minutes, check for answers to the role question.
+
+    When a candidate who was asked has replied, run the analysis: the agent
+    reads the reply and screens the CV against the role they named.
+    """
+    from email_bridge import email_ready
+    from role_askback import PendingRoles, find_role_reply
+
+    seen: set[str] = set()
+    while True:
+        time.sleep(REPLY_CHECK_MINUTES * 60)
+        try:
+            if not email_ready()[0]:
+                continue
+            new = False
+            for h, p in PendingRoles(output_root()).all_pending().items():
+                if not p.get("sent") or not p.get("email"):
+                    continue
+                try:
+                    since = time.mktime(time.strptime(p.get("asked_at", ""), "%Y-%m-%d %H:%M:%S"))
+                except ValueError:
+                    since = 0.0
+                reply = find_role_reply(p["email"], since)
+                if reply and reply["message_id"] not in seen:
+                    seen.add(reply["message_id"])
+                    new = True
+            if new:
+                log.info("a candidate answered the role question; analysing again")
+                trigger_background_analysis("a candidate replied with their role")
+        except Exception as exc:  # noqa: BLE001 — never kill the thread
+            log.warning("role-reply check failed: %s", exc)
+
+
 BULK_DECISION = {"reject": "REJECT", "advance": "SHORTLIST"}
 
 
 def _bulk_split(kind: str, role: str) -> tuple[list[dict], list[dict]]:
     """(who would get the email, who is left out and why) for a bulk send."""
     from email_bridge import email_ready
-    from screening_agent import _load_notices
+    from screening_agent import _load_notices, notice_for_cv
 
     ok, why = email_ready()
     if not ok:
@@ -821,7 +1463,7 @@ def _bulk_split(kind: str, role: str) -> tuple[list[dict], list[dict]]:
         if role and r.get("target_slug") != role:
             continue
         reason = ""
-        prior = notices.get(stages.candidate_key(r))
+        prior, earlier = notice_for_cv(notices, stages.candidate_key(r), r.get("file", ""))
         if not (r.get("email") or "").strip():
             reason = "no email address on the CV"
         elif prior:
@@ -830,6 +1472,8 @@ def _bulk_split(kind: str, role: str) -> tuple[list[dict], list[dict]]:
             reason = "role needs HR review"
         item = {"id": r["id"], "name": r.get("name", ""), "email": r.get("email", ""),
                 "role": r.get("target_role", ""), "score": r.get("adjusted_score")}
+        if earlier and not reason:
+            item["note"] = _earlier_warning(earlier)
         (skip if reason else send).append({**item, "reason": reason} if reason else item)
     return send, skip
 
@@ -853,7 +1497,8 @@ def bulk_preview(kind: str, role: str = "") -> dict:
     send, skip = _bulk_split(kind, role)
     booking = (load_roles().get(role, {}).get("booking_url") if role else "") or \
         load_config().get("notifications", {}).get("interview_booking_url") or ""
-    tpl = candidate_email(kind, {"first_name": "{first_name}"}, "{role}", booking_url=booking)
+    tpl = candidate_email(kind, {"first_name": "{first_name}"}, "{role}", booking_url=booking,
+                          custom=load_config().get("email_templates"))
     warnings = []
     if kind == "reject":
         drafts = {r["target_role"] for r in state.last_results
@@ -1263,5 +1908,7 @@ if __name__ == "__main__":
                  "    .venv/bin/python agent.py user add you@yourcompany.com\n"
                  "(or run with --no-login on this computer only)")
     threading.Thread(target=_daily_housekeeping, name="housekeeping", daemon=True).start()
+    threading.Thread(target=_reply_watch, name="reply-watch", daemon=True).start()
+    threading.Thread(target=_digest_loop, name="daily-digest", daemon=True).start()
     log.info("dashboard: http://%s:%d  |  docs: http://%s:%d/docs", args.host, args.port, args.host, args.port)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
