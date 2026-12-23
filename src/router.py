@@ -44,6 +44,7 @@ def render_scorecard(ev: Evaluation) -> str:
         f"# Candidate Scorecard — {c.name}",
         "",
         f"- **File:** `{Path(c.file).name}`",
+        f"- **Role:** {ev.target_role or '—'}",
         f"- **Email:** {c.email or '—'}",
         f"- **Phone:** {c.phone or '—'}",
         f"- **Location:** {c.location or '—'}",
@@ -85,32 +86,49 @@ def write_summary_report(evaluations: list[Evaluation], job: dict, report_path: 
     rejected = [e for e in evaluations if e.decision == "REJECT"]
     ordered = sorted(evaluations, key=lambda e: e.total_score, reverse=True)
 
+    multi = bool(job.get("multi_role"))
+    position = (f"{len(job.get('roles', []))} roles: " + ", ".join(job.get("roles", []))
+                if multi else f"{job.get('title', 'Untitled')} — {job.get('department', '')}")
     lines = [
         "# Resume Screening Summary Report",
         "",
-        f"**Position:** {job.get('title', 'Untitled')} — {job.get('department', '')}",
+        f"**Position:** {position}",
         f"**Generated:** {_timestamp()}",
         "",
         f"- Resumes processed: **{len(evaluations)}**",
         f"- Shortlisted (next round): **{len(shortlisted)}**",
         f"- Rejected: **{len(rejected)}**",
         "",
+    ]
+    if multi:
+        lines += ["## By role", "", "| Role | Candidates | Shortlisted | Rejected |", "|---|---|---|---|"]
+        per_role: dict[str, list[Evaluation]] = {}
+        for ev in evaluations:
+            per_role.setdefault(ev.target_role or "—", []).append(ev)
+        for role, evs in sorted(per_role.items()):
+            n_short = sum(e.decision == "SHORTLIST" for e in evs)
+            lines.append(f"| {role} | {len(evs)} | {n_short} | {len(evs) - n_short} |")
+        lines.append("")
+    lines += [
         "## Ranking",
         "",
-        "| Rank | Candidate | Score | Experience | Required skills | Decision |",
-        "|---|---|---|---|---|---|",
+        "| Rank | Candidate | " + ("Role | " if multi else "")
+        + "Score | Experience | Required skills | Decision |",
+        "|---|---|" + ("---|" if multi else "") + "---|---|---|---|",
     ]
     for i, ev in enumerate(ordered, start=1):
         req = f"{len(ev.matched_required)}/{len(ev.matched_required) + len(ev.missing_required)}"
+        role = f"{ev.target_role or '—'} | " if multi else ""
         lines.append(
-            f"| {i} | {ev.candidate.name} | {ev.total_score} | "
+            f"| {i} | {ev.candidate.name} | {role}{ev.total_score} | "
             f"{ev.candidate.total_experience_years:.1f}y | {req} | {ev.decision} |"
         )
 
     lines += ["", "## Shortlisted candidates", ""]
     if shortlisted:
         for ev in sorted(shortlisted, key=lambda e: e.total_score, reverse=True):
-            lines.append(f"### {ev.candidate.name} — {ev.total_score}/100")
+            lines.append(f"### {ev.candidate.name} — {ev.total_score}/100"
+                         + (f" — {ev.target_role}" if multi and ev.target_role else ""))
             lines.append(f"- Email: {ev.candidate.email or '—'} | Experience: {ev.candidate.total_experience_years:.1f}y")
             lines.append(f"- Matched required: {', '.join(ev.matched_required) or '—'}")
             lines.append(f"- Preferred hits: {', '.join(ev.matched_preferred) or '—'}")
@@ -121,7 +139,8 @@ def write_summary_report(evaluations: list[Evaluation], job: dict, report_path: 
     lines += ["## Rejected candidates", ""]
     if rejected:
         for ev in sorted(rejected, key=lambda e: e.total_score, reverse=True):
-            reasons = next((r for r in ev.reasons if r.startswith(("failed", "score"))), ev.reasons[0] if ev.reasons else "")
+            reasons = next((r for r in ev.reasons if r.startswith(("failed", "score", "agent override"))),
+                           ev.reasons[0] if ev.reasons else "")
             lines.append(f"- **{ev.candidate.name}** ({ev.total_score}): {reasons}")
     else:
         lines += ["_None._"]

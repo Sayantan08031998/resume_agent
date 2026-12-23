@@ -12,20 +12,38 @@ Endpoints:
     PUT  /api/config           update config (job/weights/thresholds/hard_rules)
     GET  /api/skills           canonical skill taxonomy (for autocomplete)
     GET  /api/resumes          list input files
-    POST /api/upload           upload one or more resumes (multipart)
+    POST /api/upload           upload resumes (multipart; optional form field role=<slug>)
     DELETE /api/resumes/{name} delete an uploaded resume
     POST /api/analyze          run analysis; returns ranked results
     GET  /api/results          last analysis results (JSON)
     GET  /api/report           summary report markdown
     GET  /api/candidates/{id}  one candidate's full scorecard data
-    GET  /api/download/{path}  download a routed file from output/
+    POST /api/candidates/{file}/role  HR sets the role for a CV ({"slug": ...})
+    GET  /api/candidates/{id}/email?kind=reject|advance  preview an email to the candidate
+    POST /api/candidates/{id}/email   HR sends it ({kind, subject, body, resend})
+    GET  /api/roles            role rubrics (roles.yaml) + careers-page check
+    GET  /api/roles/{slug}     one role rubric
+    PUT  /api/roles/{slug}     create/update a role rubric
+    GET  /api/download/{path}  download a file from output/shortlist, rejected or report
+    POST /api/login, /api/logout, GET /api/me   sign-in (every other /api call needs it)
+    GET/POST /api/emails/bulk  preview / send one email to many candidates
+    POST /api/candidates/{id}/stage   set the hiring stage ({"stage": "interview"})
+    POST /api/export           download candidates as CSV or Excel ({ids, format})
+    GET  /api/audit            activity log; POST /api/audit/{id}/undo
+    GET  /api/alerts           problems to show HR; POST /api/alerts/{id}/dismiss,
+                               POST /api/alerts/check-bounces
+    GET  /api/retention        CVs due for deletion; POST /api/retention/delete
+    GET  /api/inbox            what the inbox filter did with recent emails
+    POST /api/inbox/{uid}/accept   screen an email the filter held back
 """
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import json
 import logging
-import shutil
+import os
 import sys
 import threading
 import time
@@ -36,15 +54,18 @@ from typing import Optional
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 
 import yaml
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from candidate import extract_candidate
-from parser import SUPPORTED_EXTENSIONS, ExtractionError, extract_text
+import alerts
+import audit
+import retention
+import stages
+from auth import COOKIE_NAME, SESSION_HOURS, Sessions, Users
+from parser import SUPPORTED_EXTENSIONS, clean_filename
 from reporting import generate_visual_report
-from router import render_scorecard, route, write_summary_report
-from scoring import evaluate
+from router import write_summary_report
 from skills_db import TAXONOMY
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -55,7 +76,69 @@ VERSION = "1.1.0"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-7s %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("resume-agent.server")
 
-app = FastAPI(title="Resume Analysis Agent", version=VERSION)
+app = FastAPI(title="Resume Analysis Agent", version=VERSION,
+              docs_url=None, redoc_url=None, openapi_url=None)
+
+# ------------------------------------------------------------------ login
+sessions = Sessions()
+LOGIN = {"required": True}          # --no-login turns it off (this computer only)
+OPEN_PATHS = {"/api/health", "/api/login", "/api/logout", "/api/me"}
+
+
+def users() -> Users:
+    return Users(Path(os.environ.get("RESUME_AGENT_USERS", str(BASE_DIR / "users.json"))))
+
+
+def current_user(request: Request) -> str:
+    user = getattr(request.state, "user", None)
+    return user["email"] if user else "local"
+
+
+@app.middleware("http")
+async def require_login(request: Request, call_next):
+    """Every /api/ call needs a signed-in user, except the login calls themselves."""
+    request.state.user = sessions.get(request.cookies.get(COOKIE_NAME))
+    path = request.url.path
+    if LOGIN["required"] and path.startswith("/api/") and path not in OPEN_PATHS \
+            and request.state.user is None:
+        return JSONResponse({"detail": "please sign in"}, status_code=401)
+    return await call_next(request)
+
+
+@app.post("/api/login")
+def login(payload: dict, request: Request, response: Response) -> dict:
+    addr = request.client.host if request.client else "?"
+    wait = sessions.locked_out(addr)
+    if wait:
+        raise HTTPException(429, f"too many failed sign-ins; try again in {wait // 60 + 1} min")
+    user = users().verify(str(payload.get("email", "")), str(payload.get("password", "")))
+    if not user:
+        sessions.failed(addr)
+        log.warning("failed sign-in for %s from %s", payload.get("email", "?"), addr)
+        raise HTTPException(401, "wrong email or password")
+    sessions.succeeded(addr)
+    token = sessions.create(user)
+    response.set_cookie(COOKIE_NAME, token, max_age=SESSION_HOURS * 3600, httponly=True,
+                        samesite="strict", secure=request.url.scheme == "https")
+    audit.record(output_root(), user["email"], "sign_in", user["email"], "signed in")
+    return {"email": user["email"], "name": user["name"]}
+
+
+@app.post("/api/logout")
+def logout(request: Request, response: Response) -> dict:
+    sessions.drop(request.cookies.get(COOKIE_NAME))
+    response.delete_cookie(COOKIE_NAME)
+    return {"status": "signed out"}
+
+
+@app.get("/api/me")
+def me(request: Request) -> dict:
+    if not LOGIN["required"]:
+        return {"email": "local", "name": "", "login_required": False}
+    if request.state.user is None:
+        raise HTTPException(401, "please sign in")
+    return {**{k: request.state.user[k] for k in ("email", "name")}, "login_required": True}
+
 
 # ------------------------------------------------------------------ state
 class State:
@@ -68,6 +151,47 @@ class State:
 
 
 state = State()
+RESULTS_NAME = ".last_results.json"
+
+
+def _publish_results(results: list[dict], trajectory: Optional[dict] = None) -> None:
+    """Merge one run's results into what the dashboard shows, and save them.
+
+    A run only returns the CVs it screened (already-processed CVs are skipped
+    as duplicates), so a run after a single upload must ADD that CV to the
+    table, not replace the table. CVs no longer in input/ are dropped.
+    """
+    merged = {r["file"]: r for r in state.last_results}
+    for r in results:
+        merged[r["file"]] = r
+    present = {p.name for p in discover(input_dir())}
+    rows = [r for f, r in merged.items() if f in present]
+    rows.sort(key=lambda r: (r.get("adjusted_score") is not None, r.get("adjusted_score") or 0),
+              reverse=True)
+    state.last_results = rows
+    state.evaluations = {r["id"]: r for r in rows}
+    state.last_run_at = _now()
+    if trajectory is not None:
+        state.trajectory = trajectory
+    try:
+        path = output_root() / RESULTS_NAME
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"ran_at": state.last_run_at, "results": rows},
+                                   default=str), encoding="utf-8")
+    except OSError as exc:
+        log.warning("could not save results: %s", exc)
+    _write_reports(rows)
+
+
+def _load_saved_results() -> None:
+    """Show the last results again after a server restart."""
+    try:
+        data = json.loads((output_root() / RESULTS_NAME).read_text(encoding="utf-8"))
+        state.last_results = data.get("results", [])
+        state.evaluations = {r["id"]: r for r in state.last_results}
+        state.last_run_at = data.get("ran_at")
+    except (OSError, json.JSONDecodeError, KeyError):
+        pass
 
 
 # --------------------------------------------------------------- helpers
@@ -118,133 +242,48 @@ def discover(folder: Path) -> list[Path]:
     ]
 
 
-def analyze_all() -> list[dict]:
-    """Score every resume in input/. Returns enriched result dicts."""
+def _write_reports(rows: list[dict]) -> None:
+    """Rewrite the summary and visual reports from every CV in the results
+    table, so the Report tab matches the dashboard (a run only screens new
+    CVs). CVs on hold have no score and are left out. Never raises."""
+    from types import SimpleNamespace as NS
+
+    from roles import open_roles
+
+    scored = [r for r in rows if r.get("adjusted_score") is not None]
+    if not scored:
+        return
     cfg = load_config()
-    paths = resolve_paths(cfg)
-    folder = paths["input_dir"]
-    files = discover(folder)
-    results: list[dict] = []
-
-    for path in files:
-        try:
-            text = extract_text(path)
-            if len(text.strip()) < 40:
-                raise ExtractionError("too little text extracted (scanned image?)")
-            cand = extract_candidate(str(path), text)
-            ev = evaluate(cand, cfg["job"], cfg["weights"], cfg["thresholds"], cfg["hard_rules"])
-        except ExtractionError as exc:
-            log.warning("extraction failed for %s: %s", path.name, exc)
-            results.append({
-                "id": path.stem, "file": path.name, "name": path.stem,
-                "error": str(exc), "score": None, "decision": "ERROR",
-                "matched_required": [], "missing_required": [], "matched_preferred": [],
-                "reasons": [f"could not parse: {exc}"],
-                "email": "", "experience_years": 0, "skills": [],
-                "breakdown": {}, "routed_to": None, "processed_at": _now(),
-            })
-            continue
-
-        dest = route(ev, paths, copy_mode=cfg["output"].get("copy_mode", True),
-                     write_feedback=cfg["output"].get("write_feedback_files", True))
-
-        payload = {
-            "id": path.stem,
-            "file": path.name,
-            "name": cand.name,
-            "email": cand.email,
-            "phone": cand.phone,
-            "location": cand.location,
-            "experience_years": cand.total_experience_years,
-            "seniority_level": cand.seniority_level,
-            "max_job_title": cand.max_job_title,
-            "education_level": cand.max_education_level,
-            "fields_of_study": cand.fields_of_study,
-            "skills": cand.skills,
-            "matched_required": ev.matched_required,
-            "missing_required": ev.missing_required,
-            "matched_preferred": ev.matched_preferred,
-            "score": ev.total_score,
-            "decision": ev.decision,
-            "reasons": ev.reasons,
-            "breakdown": {
-                "skills": ev.score.skills_score,
-                "experience": ev.score.experience_score,
-                "education": ev.score.education_score,
-                "keywords": ev.score.keyword_score,
-                "quality": ev.score.quality_score,
-            },
-            "routed_to": str(dest.relative_to(BASE_DIR)) if dest else None,
-            "error": None,
-            "processed_at": _now(),
-        }
-        results.append(payload)
-        state.evaluations[path.stem] = payload
-
-    scored = [r for r in results if r["score"] is not None]
-    write_summary_report_from(scored, cfg, paths["report_file"])
-    visual_report_path = _generate_visual_report(scored, cfg, paths)
-
-    state.last_results = sorted(results, key=lambda r: (r["score"] is not None, r["score"] or 0), reverse=True)
-    state.last_run_at = _now()
-    return state.last_results
-
-
-def write_summary_report_from(results: list[dict], cfg: dict, report_path: Path) -> None:
-    """Reuse router.write_summary_report by rebuilding lightweight Evaluation objects."""
-    from types import SimpleNamespace
-
-    class _Ev(SimpleNamespace):
-        pass
-
     evals = []
-    for r in results:
-        ev = _Ev(
-            candidate=_Ev(
-                name=r["name"], email=r["email"], phone=r.get("phone", ""),
-                location=r.get("location", ""), total_experience_years=r["experience_years"],
-                max_job_title=r.get("max_job_title", ""), fields_of_study=r.get("fields_of_study", []),
-                skills=r.get("skills", []),
-            ),
-            total_score=r["score"], decision=r["decision"], reasons=r["reasons"],
-            matched_required=r["matched_required"], missing_required=r["missing_required"],
-            matched_preferred=r["matched_preferred"],
-        )
-        evals.append(ev)
-    try:
-        write_summary_report(evals, cfg["job"], report_path)  # type: ignore[arg-type]
-    except Exception as exc:  # noqa: BLE001 - reporting must never kill a run
-        log.error("summary report failed: %s", exc)
-
-
-def _generate_visual_report(results: list[dict], cfg: dict, paths: dict) -> Optional[Path]:
-    """Build the chart-based HTML report via src/reporting.py (never fatal)."""
-    from types import SimpleNamespace
-
-    class _Ev(SimpleNamespace):
-        pass
-
-    evals = []
-    for r in results:
+    for r in scored:
         b = r.get("breakdown") or {}
-        ev = _Ev(
-            candidate=_Ev(name=r["name"], email=r["email"],
-                          total_experience_years=r["experience_years"]),
-            score=_Ev(skills_score=b.get("skills", 0), experience_score=b.get("experience", 0),
-                      education_score=b.get("education", 0), keyword_score=b.get("keywords", 0),
-                      quality_score=b.get("quality", 0)),
-            total_score=r["score"] or 0, decision=r["decision"],
-            matched_required=r["matched_required"], missing_required=r["missing_required"],
-            reasons=r.get("reasons", []),
-        )
-        evals.append(ev)
-    out_dir = resolve_paths(cfg).get("report_dir") or (BASE_DIR / "output" / "report")
+        evals.append(NS(
+            candidate=NS(name=r["name"], email=r.get("email", ""), phone=r.get("phone", ""),
+                         location="", total_experience_years=r.get("experience_years", 0),
+                         max_job_title=r.get("max_job_title", ""), fields_of_study=[],
+                         skills=r.get("skills", [])),
+            score=NS(skills_score=b.get("skills", 0), experience_score=b.get("experience", 0),
+                     education_score=b.get("education", 0), keyword_score=b.get("keywords", 0),
+                     quality_score=b.get("quality", 0)),
+            total_score=r["adjusted_score"], decision=r["decision"], reasons=r.get("reasons", []),
+            matched_required=r.get("matched_required", []),
+            missing_required=r.get("missing_required", []),
+            matched_preferred=r.get("matched_preferred", []),
+            target_role=r.get("target_role") or "",
+        ))
+    if open_roles():
+        used = sorted({e.target_role for e in evals if e.target_role})
+        job = {"title": used[0] if len(used) == 1 else f"{len(used)} roles", "department": "",
+               "roles": used, "multi_role": True}
+    else:
+        job = cfg["job"]
+    paths = resolve_paths(cfg)
     try:
-        return generate_visual_report(evals, cfg["job"], Path(out_dir),  # type: ignore[arg-type]
-                                      cutoff=float(cfg["thresholds"].get("shortlist_score", 60)))
-    except Exception as exc:  # noqa: BLE001
-        log.error("visual report failed: %s", exc)
-        return None
+        write_summary_report(evals, job, paths["report_file"])  # type: ignore[arg-type]
+        generate_visual_report(evals, job, paths["output_root"] / "report",  # type: ignore[arg-type]
+                               cutoff=float(cfg["thresholds"].get("shortlist_score", 60)))
+    except Exception as exc:  # noqa: BLE001 — reporting must never break the dashboard
+        log.error("report rewrite failed: %s", exc)
 
 
 def _now() -> str:
@@ -263,17 +302,20 @@ def get_config() -> dict:
 
 
 @app.put("/api/config")
-def update_config(payload: dict) -> dict:
+def update_config(payload: dict, request: Request) -> dict:
     """Merge-update top-level config sections (job/weights/thresholds/hard_rules/output)."""
     cfg = load_config()
-    allowed = {"job", "weights", "thresholds", "hard_rules", "output", "notifications"}
+    allowed = {"job", "weights", "thresholds", "hard_rules", "output", "notifications", "retention", "inbox"}
     for key, value in payload.items():
         if key not in allowed:
             raise HTTPException(400, f"cannot update '{key}' via API; allowed: {sorted(allowed)}")
         if not isinstance(value, dict):
             raise HTTPException(400, f"'{key}' must be an object")
         cfg[key] = {**cfg.get(key, {}), **value}
+    before = {k: load_config().get(k, {}) for k in payload}
     save_config(cfg)
+    audit.record(output_root(), current_user(request), "config", "config.yaml",
+                 f"changed settings: {', '.join(payload)}", undo={"type": "config", "prev": before})
     log.info("config updated (sections: %s)", ", ".join(payload))
     return {"status": "saved", "config": cfg}
 
@@ -301,6 +343,7 @@ def list_resumes() -> dict:
                 "decision": outcomes.get(f.name, {}).get("decision"),
                 "score": outcomes.get(f.name, {}).get("score"),
                 "target_role": outcomes.get(f.name, {}).get("target_role"),
+                "duplicate_of": outcomes.get(f.name, {}).get("duplicate_of"),
             }
             for f in files
         ],
@@ -321,6 +364,10 @@ def _registry_outcomes() -> dict[str, dict]:
                     "score": entry.get("score"),
                     "target_role": entry.get("target_role"),
                 }
+        dup_path = output_root() / ".duplicates.json"
+        if dup_path.is_file():
+            for f, of in json.loads(dup_path.read_text(encoding="utf-8")).items():
+                out[f] = {"decision": "DUPLICATE", "score": None, "target_role": None, "duplicate_of": of}
         # overlay richer info (scores, roles) from the last analysis results
         for r in state.last_results:
             if r.get("file") in out or r.get("file"):
@@ -335,31 +382,58 @@ def _registry_outcomes() -> dict[str, dict]:
 
 
 @app.post("/api/upload")
-async def upload(files: list[UploadFile] = File(...)) -> dict:
+async def upload(request: Request, files: list[UploadFile] = File(...),
+                 role: str = Form("")) -> dict:
+    """Save uploaded CVs to input/ and screen them in the background.
+
+    role (optional): the role slug HR is uploading these CVs for. Manual
+    uploads have no email subject, so without it the role must come from the
+    CV text or file name; with it, every uploaded CV is scored for that role.
+    """
+    from roles import RoleAssignments, open_roles
+
+    role = (role or "").strip()
+    roles = open_roles()
+    if role and role not in roles:
+        raise HTTPException(400, f"'{role}' is not an open role; choose one of: {', '.join(roles)}")
     folder = input_dir()
     folder.mkdir(parents=True, exist_ok=True)
-    saved, rejected = [], []
+    saved, rejected, renamed = [], [], []
     for f in files:
         suffix = Path(f.filename or "").suffix.lower()
         if suffix not in SUPPORTED_EXTENSIONS:
             rejected.append({"name": f.filename, "reason": f"unsupported type '{suffix}'"})
             continue
-        dest = folder / Path(f.filename).name  # basename only — no traversal
         data = await f.read()
         if len(data) > 15 * 1024 * 1024:
             rejected.append({"name": f.filename, "reason": "file too large (>15MB)"})
             continue
+        dest = folder / Path(f.filename).name  # basename only — no traversal
+        if dest.is_file() and dest.read_bytes() != data:
+            # a different CV with the same name (e.g. "Resume.pdf"): keep both
+            n = 2
+            while (folder / f"{dest.stem}_{n}{dest.suffix}").exists():
+                n += 1
+            renamed.append({"from": dest.name, "to": f"{dest.stem}_{n}{dest.suffix}"})
+            dest = folder / f"{dest.stem}_{n}{dest.suffix}"
         dest.write_bytes(data)
         saved.append(dest.name)
-        log.info("uploaded %s (%.1f KB)", dest.name, len(data) / 1024)
+        if role:
+            RoleAssignments(output_root()).set(dest.name, role)
+        log.info("uploaded %s (%.1f KB)%s", dest.name, len(data) / 1024,
+                 f" for role {role}" if role else "")
+
+    if saved:
+        audit.record(output_root(), current_user(request), "upload", ", ".join(saved[:10]),
+                     f"uploaded {len(saved)} CV(s)" + (f" for {roles[role]['title']}" if role else ""))
 
     # ── async pipeline: screen the new uploads in the background ──────────
     analysis = None
     if saved and config_flag("auto_analyze", True):
         analysis = trigger_background_analysis(
             reason=f"{len(saved)} upload(s): {', '.join(saved[:3])}")
-    return {"saved": saved, "rejected": rejected,
-            "analysis": analysis}
+    return {"saved": saved, "rejected": rejected, "renamed": renamed,
+            "role": roles[role]["title"] if role else None, "analysis": analysis}
 
 
 # ─────────────────────────── background analysis ───────────────────────────
@@ -375,9 +449,12 @@ def trigger_background_analysis(reason: str = "manual") -> Optional[dict]:
     """
     with _analysis_lock:
         if _analysis_state["running"]:
-            log.info("analysis already running (%s) — skipping trigger", _analysis_state["reason"])
-            return {"status": "already_running"}
-        _analysis_state.update(running=True, started_at=time.time(),
+            # files uploaded mid-run were not in that run's file list:
+            # run once more when it finishes so they are screened too
+            _analysis_state["rerun"] = True
+            log.info("analysis already running (%s) — will run again after it", _analysis_state["reason"])
+            return {"status": "queued"}
+        _analysis_state.update(running=True, started_at=time.time(), rerun=False,
                                reason=reason, finished_at=None, summary=None, error=None)
 
     def _run():
@@ -387,15 +464,17 @@ def trigger_background_analysis(reason: str = "manual") -> Optional[dict]:
             cfg = load_config()
             paths = resolve_paths(cfg)
             summary = run_agent(cfg, paths)
+            with _analysis_lock:
+                again = _analysis_state.pop("rerun", False)
+            if again:
+                log.info("running again for files uploaded during the last run")
+                first = summary.get("results", [])
+                summary = run_agent(load_config(), paths)
+                seen = {r["file"] for r in summary.get("results", [])}
+                summary["results"] = [r for r in first if r["file"] not in seen] + summary["results"]
             results = summary.get("results", [])
             # publish to the dashboard so /api/results reflects this run
-            state.last_results = sorted(
-                results,
-                key=lambda r: (r.get("adjusted_score") is not None,
-                               r.get("adjusted_score") or 0),
-                reverse=True)
-            state.last_run_at = _now()
-            state.trajectory = summary.get("trajectory", {})
+            _publish_results(results, summary.get("trajectory", {}))
             with _analysis_lock:
                 _analysis_state.update(
                     running=False, finished_at=time.time(), summary={
@@ -408,6 +487,7 @@ def trigger_background_analysis(reason: str = "manual") -> Optional[dict]:
             log.info("background analysis done (%s)", reason)
         except Exception as exc:  # noqa: BLE001 — surface, never crash the server
             log.error("background analysis failed: %s", exc)
+            alerts.raise_alert(output_root(), "run", f"A screening run failed: {exc}", key="run")
             with _analysis_lock:
                 _analysis_state.update(running=False, error=str(exc),
                                        finished_at=time.time())
@@ -427,95 +507,679 @@ def analysis_status() -> dict:
 
 
 @app.delete("/api/resumes/{name}")
-def delete_resume(name: str) -> dict:
+def delete_resume(name: str, request: Request) -> dict:
+    """Move a CV to the trash (undo from the Activity tab; emptied after trash_days)."""
     target = (input_dir() / name).resolve()
     if input_dir().resolve() not in target.parents or not target.is_file():
         raise HTTPException(404, "resume not found")
-    target.unlink()
+    trashed = retention.to_trash(output_root(), target)
+    _publish_results([])          # drops the deleted CV from the results table
+    audit.record(output_root(), current_user(request), "delete", name, f"deleted {name}",
+                 undo={"type": "restore", "trashed": trashed})
     return {"status": "deleted", "name": name}
 
 
-@app.get("/api/jobs")
-def jobs_endpoint() -> dict:
-    """Live openings from the careers page + current validation state."""
-    import yaml as _yaml
-    from job_validate import validate_configured_job
+# ------------------------------------------------------------------ roles
+@app.get("/api/roles")
+def roles_list(refresh: bool = False) -> dict:
+    """Role rubrics from roles.yaml, plus how they compare to the careers page.
 
-    cfg = load_config()
-    v = validate_configured_job(cfg["job"].get("title", ""),
-                                cfg["job"].get("source_url", ""))
+    mode is "multi_role" when roles.yaml has open roles, else "single_job"
+    (every CV is scored against config.yaml's job).
+    """
+    from roles import careers_check, load_roles, unknown_skills
+
+    roles = load_roles()
+    open_count = sum(1 for r in roles.values() if r["status"] != "closed")
     return {
-        "validation": v,
-        "configured_title": cfg["job"].get("title", ""),
-        "source_url": cfg["job"].get("source_url", ""),
+        "mode": "multi_role" if open_count else "single_job",
+        "roles": [{**r, "unknown_skills": unknown_skills(r)} for r in roles.values()],
+        "careers": careers_check(roles, output_root(), refresh=refresh) if roles else None,
     }
 
 
-@app.post("/api/jobs/resolve")
-def resolve_job_endpoint(payload: dict) -> dict:
-    """User picked a job (slug or title) — sync the rubric to it."""
-    from job_validate import resolve_job
+@app.get("/api/roles/{slug}")
+def role_get(slug: str) -> dict:
+    from roles import load_roles
 
-    choice = str(payload.get("choice", "")).strip()
-    if not choice:
-        raise HTTPException(400, "provide 'choice' (slug or exact title)")
+    roles = load_roles()
+    if slug not in roles:
+        raise HTTPException(404, f"no role '{slug}' in roles.yaml")
+    return roles[slug]
+
+
+@app.put("/api/roles/{slug}")
+def role_put(slug: str, payload: dict, request: Request) -> dict:
+    """Create or update one role's rubric (written to roles.yaml)."""
+    import roles as roles_mod
+
+    before = None
     try:
-        result = resolve_job(choice, CONFIG_PATH)
+        raw = yaml.safe_load(roles_mod.ROLES_PATH.read_text(encoding="utf-8")) or {}
+        before = (raw.get("roles") or {}).get(slug)
+    except OSError:
+        pass
+    try:
+        role = roles_mod.save_role(slug, payload)
     except ValueError as exc:
-        raise HTTPException(422, str(exc))
-    # hot-reload config into server state
-    return {"status": "synced", **result}
+        raise HTTPException(400, str(exc))
+    changed = sorted(k for k in payload if (before or {}).get(k) != payload[k])
+    audit.record(output_root(), current_user(request), "rubric", slug,
+                 f"{'edited' if before else 'created'} the rubric for {role['title']}"
+                 + (f" ({', '.join(changed)})" if changed and before else ""),
+                 undo={"type": "rubric", "slug": slug, "prev": before} if before else None)
+    return {"status": "saved", "role": role}
+
+
+def _apply_role(file_name: str, slug: Optional[str]) -> list[str]:
+    """Set (or with None, clear) HR's role for a CV and clear its earlier result,
+    so the next run screens it again. Returns the output files removed."""
+    from dedup import DuplicateRegistry
+    from roles import RoleAssignments
+
+    root = output_root()
+    RoleAssignments(root).set(file_name, slug)
+    DuplicateRegistry(root).forget_file(file_name)
+    removed = []
+    for f in retention.routed_copies(root, file_name):
+        f.unlink()
+        removed.append(f"{f.parent.name}/{f.name}")
+    return removed
+
+
+@app.post("/api/candidates/{file_name}/role")
+def assign_role(file_name: str, payload: dict, request: Request) -> dict:
+    """HR picks the role for a CV. It is scored against that role on the next run."""
+    from roles import RoleAssignments, open_roles
+
+    slug = str(payload.get("slug", "")).strip()
+    roles = open_roles()
+    if slug not in roles:
+        raise HTTPException(400, f"'{slug}' is not an open role; choose one of: {', '.join(roles)}")
+    src = (input_dir() / file_name).resolve()
+    if input_dir().resolve() not in src.parents or not src.is_file():
+        raise HTTPException(404, "resume not found in input/")
+
+    prev = RoleAssignments(output_root()).get(src.name)
+    removed = _apply_role(src.name, slug)
+    audit.record(output_root(), current_user(request), "role", src.name,
+                 f"set the role of {src.name} to {roles[slug]['title']}",
+                 undo={"type": "role", "file": src.name, "prev": prev})
+    log.info("role for %s set to %s by HR (removed %d earlier output file(s))",
+             src.name, slug, len(removed))
+    return {"status": "assigned", "file": src.name, "slug": slug, "title": roles[slug]["title"],
+            "removed": removed, "note": "run the analysis again to score it against this role"}
+
+
+# ------------------------------------------------- HR emails to candidates
+_email_lock = threading.Lock()
+EMAIL_KINDS = {"reject": "REJECT", "advance": "ADVANCE"}
+
+
+def _row_by_id(cid: str) -> dict:
+    row = next((r for r in state.last_results if r.get("id") == cid), None)
+    if row is None:
+        raise HTTPException(404, "candidate not found; run the analysis again")
+    return row
+
+
+def _with_notices(rows: list[dict]) -> list[dict]:
+    """Add 'emailed' ({decision, at, by, role}) and 'stage' to each row."""
+    from screening_agent import _load_notices
+
+    root = output_root()
+    notices = _load_notices(root)
+    all_st = stages.all_stages(root)
+    out = []
+    for r in rows:
+        key = stages.candidate_key(r) if r.get("decision") != "ERROR" else ""
+        prior = notices.get(key) if key else None
+        extra = {"stage": all_st.get(key, {}).get("stage", "screening") if key else "screening"}
+        if prior:
+            extra["emailed"] = {k: prior.get(k) for k in ("decision", "at", "by", "role")}
+        out.append({**r, **extra})
+    return out
+
+
+def _booking_url(row: dict) -> str:
+    from roles import load_roles
+
+    role = load_roles().get(row.get("target_slug") or "", {})
+    return (role.get("booking_url") or
+            load_config().get("notifications", {}).get("interview_booking_url") or "")
+
+
+def _after_email(row: dict, kind: str, user: str) -> None:
+    """Move the candidate's stage on after an email: next stage → interview, reject → rejected."""
+    key = stages.candidate_key(row)
+    if not key:
+        return
+    current = stages.get_stage(output_root(), key)
+    new = "interview" if kind == "advance" else "rejected"
+    if current == "screening" or (kind == "reject" and current != "rejected"):
+        stages.set_stage(output_root(), key, new, user, row.get("file", ""))
+
+
+def _email_problems(row: dict, kind: str) -> tuple[list[str], list[str]]:
+    """(blocking problems, warnings) for emailing this candidate."""
+    from email_bridge import email_ready
+
+    blocking, warnings = [], []
+    ok, why = email_ready()
+    if not ok:
+        blocking.append(why)
+    if not (row.get("email") or "").strip():
+        blocking.append("no email address was found on this CV")
+    if row.get("decision") in ("ON_HOLD", "ERROR"):
+        blocking.append("this CV has no role yet; set its role and run the analysis first")
+    if row.get("needs_review"):
+        warnings.append(f"the role needs HR review: {row.get('review_reason', '')}".rstrip(": "))
+    if kind == "reject" and row.get("decision") == "SHORTLIST":
+        warnings.append("the agent shortlisted this candidate")
+    if kind == "advance" and row.get("decision") == "REJECT":
+        warnings.append("the agent rejected this candidate")
+    if kind == "reject" and row.get("rubric_status") == "draft":
+        warnings.append("this CV was scored against a draft rubric that HR has not approved")
+    return blocking, warnings
+
+
+@app.get("/api/candidates/{cid}/email")
+def email_preview(cid: str, kind: str) -> dict:
+    """The email HR is about to send: address, subject, body, and anything to check first."""
+    from email_bridge import candidate_email
+    from screening_agent import _load_notices, _notice_key
+
+    if kind not in EMAIL_KINDS:
+        raise HTTPException(400, "kind must be 'reject' or 'advance'")
+    row = _row_by_id(cid)
+    role = row.get("target_role") or load_config().get("job", {}).get("title", "open role")
+    blocking, warnings = _email_problems(row, kind)
+    prior = _load_notices(output_root()).get(_notice_key(row))
+    return {"kind": kind, "to": row.get("email", ""), "name": row.get("name", ""), "role": role,
+            **candidate_email(kind, row, role, booking_url=_booking_url(row)),
+            "can_send": not blocking, "blocking": blocking, "warnings": warnings,
+            "already": {k: prior.get(k) for k in ("decision", "at", "by")} if prior else None}
+
+
+@app.post("/api/candidates/{cid}/email")
+def email_send(cid: str, payload: dict, request: Request) -> dict:
+    """HR sends a candidate a rejection or a next-stage email.
+
+    payload: {kind: reject|advance, subject, body, resend: bool}
+    A candidate who was already emailed is refused with 409 unless resend is true.
+    Works whether or not notifications.reject_emails is on: that setting only
+    controls the emails the agent sends by itself.
+    """
+    from email_bridge import send_candidate_email
+    from screening_agent import _load_notices, _notice_key, _save_notices, record_notice
+
+    kind = str(payload.get("kind", ""))
+    if kind not in EMAIL_KINDS:
+        raise HTTPException(400, "kind must be 'reject' or 'advance'")
+    subject = str(payload.get("subject", "")).strip()
+    body = str(payload.get("body", "")).strip()
+    if not subject or not body:
+        raise HTTPException(400, "the subject and the message can't be empty")
+    if len(subject) > 300 or len(body) > 20000:
+        raise HTTPException(400, "the subject or the message is too long")
+    row = _row_by_id(cid)
+    blocking, _ = _email_problems(row, kind)
+    if blocking:
+        raise HTTPException(400, "; ".join(blocking))
+
+    root = output_root()
+    key = _notice_key(row)
+    user = current_user(request)
+    if not _email_lock.acquire(timeout=60):
+        raise HTTPException(409, "another email is being sent; try again")
+    try:
+        notices = _load_notices(root)
+        prior = notices.get(key)
+        if prior and not payload.get("resend"):
+            raise HTTPException(409, f"already emailed ({prior.get('decision', '?').lower()}) "
+                                     f"on {prior.get('at', '?')}")
+        out = send_candidate_email(row["email"], subject, body + "\n")
+        if not out.get("sent"):
+            why = out.get("error") or out.get("reason", "?")
+            alerts.raise_alert(root, "email", f"An email to {row['email']} failed: {why}",
+                               key="email:hr-send")
+            raise HTTPException(502, f"email not sent: {why}")
+        alerts.clear(root, "email:hr-send")
+        role = row.get("target_role") or ""
+        entry = record_notice(notices, key, EMAIL_KINDS[kind], row.get("file", ""), role, by=user)
+        _save_notices(root, notices)
+    finally:
+        _email_lock.release()
+    _after_email(row, kind, user)
+    audit.record(root, user, "email", row.get("file", ""),
+                 f"sent a {'next-stage' if kind == 'advance' else 'rejection'} email to "
+                 f"{row.get('name', '')} ({role or 'no role'})")
+    log.info("HR sent a %s email for %s (%s)", kind, row.get("file"), role or "no role")
+    return {"status": "sent", "to": row["email"], "subject": subject,
+            "emailed": {k: entry.get(k) for k in ("decision", "at", "by", "role")}}
+
+
+# ------------------------------------------------------------------ inbox
+@app.get("/api/inbox")
+def inbox_log(limit: int = 100) -> dict:
+    """Recent emails that carried a CV: screened, or held for HR to check.
+
+    Skipped emails (newsletters, invoices, bounces...) are never shown here;
+    they stay in output/.inbox_log.json for troubleshooting only.
+    """
+    from email_bridge import INBOX_LOG_NAME, email_ready
+
+    try:
+        entries = json.loads((output_root() / INBOX_LOG_NAME).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        entries = []
+    ok, why = email_ready()
+    return {"email_ready": ok, "why": why,
+            "entries": [e for e in reversed(entries)
+                        if e.get("verdict") in ("saved", "review")][:max(1, min(limit, 300))]}
+
+
+@app.post("/api/inbox/{uid}/accept")
+def inbox_accept(uid: str, request: Request) -> dict:
+    """HR: this email does have a CV. Save its attachments and screen them."""
+    from email_bridge import INBOX_LOG_NAME, fetch_by_uid
+
+    try:
+        saved = fetch_by_uid(uid, input_dir(), output_root() / INBOX_LOG_NAME)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(502, f"couldn't read the inbox: {exc}")
+    if not saved:
+        raise HTTPException(400, "that email has no PDF, Word or text attachment")
+    audit.record(output_root(), current_user(request), "upload", ", ".join(saved),
+                 f"screened {', '.join(saved)} from an email the filter had held back")
+    analysis = trigger_background_analysis(reason=f"HR accepted an email: {', '.join(saved)}") \
+        if config_flag("auto_analyze", True) else None
+    return {"saved": saved, "analysis": analysis}
+
+
+# ------------------------------------------------------------- bulk email
+BULK_DECISION = {"reject": "REJECT", "advance": "SHORTLIST"}
+
+
+def _bulk_split(kind: str, role: str) -> tuple[list[dict], list[dict]]:
+    """(who would get the email, who is left out and why) for a bulk send."""
+    from email_bridge import email_ready
+    from screening_agent import _load_notices
+
+    ok, why = email_ready()
+    if not ok:
+        raise HTTPException(400, why)
+    notices = _load_notices(output_root())
+    send, skip = [], []
+    for r in state.last_results:
+        if r.get("decision") != BULK_DECISION[kind]:
+            continue
+        if role and r.get("target_slug") != role:
+            continue
+        reason = ""
+        prior = notices.get(stages.candidate_key(r))
+        if not (r.get("email") or "").strip():
+            reason = "no email address on the CV"
+        elif prior:
+            reason = f"already emailed on {prior.get('at', '?')[:10]}"
+        elif r.get("needs_review"):
+            reason = "role needs HR review"
+        item = {"id": r["id"], "name": r.get("name", ""), "email": r.get("email", ""),
+                "role": r.get("target_role", ""), "score": r.get("adjusted_score")}
+        (skip if reason else send).append({**item, "reason": reason} if reason else item)
+    return send, skip
+
+
+def _fill(template: str, row: dict) -> str:
+    first = (row.get("name") or "there").split()[0].title()
+    return template.replace("{first_name}", first).replace("{role}", row.get("target_role") or "")
+
+
+@app.get("/api/emails/bulk")
+def bulk_preview(kind: str, role: str = "") -> dict:
+    """Who a bulk email would go to, who is left out, and the editable template.
+
+    The template may use {first_name} and {role}; they are filled per candidate.
+    """
+    from email_bridge import candidate_email
+    from roles import load_roles
+
+    if kind not in BULK_DECISION:
+        raise HTTPException(400, "kind must be 'reject' or 'advance'")
+    send, skip = _bulk_split(kind, role)
+    booking = (load_roles().get(role, {}).get("booking_url") if role else "") or \
+        load_config().get("notifications", {}).get("interview_booking_url") or ""
+    tpl = candidate_email(kind, {"first_name": "{first_name}"}, "{role}", booking_url=booking)
+    warnings = []
+    if kind == "reject":
+        drafts = {r["target_role"] for r in state.last_results
+                  if r.get("rubric_status") == "draft" and any(x["id"] == r["id"] for x in send)}
+        if drafts:
+            warnings.append("these rejections are based on draft rubrics HR has not approved: "
+                            + ", ".join(sorted(drafts)))
+    return {"kind": kind, "role": role, "recipients": send, "skipped": skip,
+            "warnings": warnings, **tpl}
+
+
+@app.post("/api/emails/bulk")
+def bulk_send(payload: dict, request: Request) -> dict:
+    """Send the same email to many candidates. payload: {kind, role, ids, subject, body}.
+
+    Only candidates the preview offered are emailed (anyone emailed since is
+    skipped). Each gets the template with {first_name} and {role} filled in.
+    """
+    from email_bridge import send_candidate_emails
+    from screening_agent import _load_notices, _save_notices, record_notice
+
+    kind = str(payload.get("kind", ""))
+    if kind not in BULK_DECISION:
+        raise HTTPException(400, "kind must be 'reject' or 'advance'")
+    subject = str(payload.get("subject", "")).strip()
+    body = str(payload.get("body", "")).strip()
+    if not subject or not body:
+        raise HTTPException(400, "the subject and the message can't be empty")
+    ids = set(payload.get("ids") or [])
+    if not ids:
+        raise HTTPException(400, "choose at least one candidate")
+    if len(ids) > 500:
+        raise HTTPException(400, "send at most 500 emails at a time")
+    user = current_user(request)
+    root = output_root()
+    if not _email_lock.acquire(timeout=60):
+        raise HTTPException(409, "another email is being sent; try again")
+    try:
+        send, _ = _bulk_split(kind, str(payload.get("role", "")))
+        rows = {r["id"]: r for r in state.last_results}
+        targets = [rows[x["id"]] for x in send if x["id"] in ids]
+        results = send_candidate_emails(
+            [(r["email"], _fill(subject, r), _fill(body, r) + "\n") for r in targets])
+        notices = _load_notices(root)
+        sent, failed = [], []
+        for r, out in zip(targets, results):
+            if out.get("sent"):
+                record_notice(notices, stages.candidate_key(r), EMAIL_KINDS[kind],
+                              r.get("file", ""), r.get("target_role", ""), by=user)
+                sent.append(r)
+            else:
+                failed.append({"name": r.get("name"), "email": r.get("email"),
+                               "error": out.get("error") or out.get("reason", "?")})
+        _save_notices(root, notices)
+    finally:
+        _email_lock.release()
+    for r in sent:
+        _after_email(r, kind, user)
+    if failed:
+        alerts.raise_alert(root, "email", f"{len(failed)} of {len(targets)} bulk emails failed: "
+                           + "; ".join(f"{f['email']} ({f['error']})" for f in failed[:5]),
+                           key="email:bulk")
+    label = "next-stage" if kind == "advance" else "rejection"
+    audit.record(root, user, "bulk_email", payload.get("role") or "all roles",
+                 f"sent {len(sent)} {label} email(s)" + (f", {len(failed)} failed" if failed else "")
+                 + ": " + ", ".join(r.get("name", "") for r in sent[:20])
+                 + (" …" if len(sent) > 20 else ""))
+    log.info("bulk %s email by %s: %d sent, %d failed", kind, user, len(sent), len(failed))
+    return {"sent": len(sent), "failed": failed,
+            "skipped": len(ids) - len(targets)}
+
+
+# ----------------------------------------------------------------- stages
+@app.post("/api/candidates/{cid}/stage")
+def set_candidate_stage(cid: str, payload: dict, request: Request) -> dict:
+    row = _row_by_id(cid)
+    stage = str(payload.get("stage", ""))
+    user = current_user(request)
+    key = stages.candidate_key(row)
+    try:
+        prev = stages.set_stage(output_root(), key, stage, user, row.get("file", ""))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    if prev != stage:
+        audit.record(output_root(), user, "stage", row.get("file", ""),
+                     f"moved {row.get('name', '')} from {stages.STAGES[prev]} to {stages.STAGES[stage]}",
+                     undo={"type": "stage", "key": key, "stage": prev, "file": row.get("file", "")})
+    return {"stage": stage, "previous": prev}
+
+
+# ----------------------------------------------------------------- export
+EXPORT_COLUMNS = [("Name", "name"), ("Email", "email"), ("Phone", "phone"),
+                  ("Role", "target_role"), ("Score", "adjusted_score"), ("Decision", "decision"),
+                  ("Stage", "stage"), ("Experience (years)", "experience_years"),
+                  ("Matched required skills", "matched_required"),
+                  ("Missing required skills", "missing_required"), ("Skills", "skills"),
+                  ("Needs review", "needs_review"), ("Emailed", "emailed"), ("CV file", "file")]
+
+
+def _cell(value) -> str | float | int:
+    if isinstance(value, list):
+        value = ", ".join(map(str, value))
+    elif isinstance(value, dict):
+        value = f"{value.get('decision', '').lower()} {value.get('at', '')}".strip()
+    elif isinstance(value, bool):
+        value = "yes" if value else ""
+    elif value is None:
+        value = ""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        value = "'" + value      # stop spreadsheets running it as a formula
+    return value
+
+
+@app.post("/api/export")
+def export(payload: dict, request: Request):
+    """Download the given candidates as CSV or Excel. payload: {ids, format: csv|xlsx}."""
+    fmt = str(payload.get("format", "csv"))
+    if fmt not in ("csv", "xlsx"):
+        raise HTTPException(400, "format must be csv or xlsx")
+    wanted = list(payload.get("ids") or [])
+    by_id = {r["id"]: r for r in _with_notices(state.last_results)}
+    rows = [by_id[i] for i in wanted if i in by_id]
+    if not rows:
+        raise HTTPException(400, "no candidates to export")
+    for r in rows:
+        r["stage"] = stages.STAGES.get(r.get("stage", "screening"), r.get("stage"))
+    table = [[h for h, _ in EXPORT_COLUMNS]] + [[_cell(r.get(k)) for _, k in EXPORT_COLUMNS]
+                                                for r in rows]
+    stamp = time.strftime("%Y%m%d-%H%M")
+    audit.record(output_root(), current_user(request), "export", f"{len(rows)} candidate(s)",
+                 f"exported {len(rows)} candidate(s) as {fmt.upper()}")
+    if fmt == "csv":
+        buf = io.StringIO()
+        csv.writer(buf).writerows(table)
+        return Response("\ufeff" + buf.getvalue(), media_type="text/csv",
+                        headers={"Content-Disposition": f'attachment; filename="candidates-{stamp}.csv"'})
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Candidates"
+    for line in table:
+        ws.append(line)
+    for c in ws[1]:
+        c.font = Font(bold=True)
+    ws.freeze_panes = "A2"
+    for col, width in zip("ABCDEFGHIJKLMN", (24, 30, 16, 36, 8, 12, 12, 10, 40, 40, 60, 12, 22, 30)):
+        ws.column_dimensions[col].width = width
+    buf = io.BytesIO()
+    wb.save(buf)
+    return Response(buf.getvalue(),
+                    media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="candidates-{stamp}.xlsx"'})
+
+
+# ------------------------------------------------------- activity and undo
+@app.get("/api/audit")
+def audit_log(limit: int = 300) -> dict:
+    return {"entries": audit.entries(output_root(), limit=min(max(limit, 1), 2000))}
+
+
+@app.post("/api/audit/{entry_id}/undo")
+def audit_undo(entry_id: str, request: Request) -> dict:
+    from roles import save_role
+
+    root = output_root()
+    entry = audit.get(root, entry_id)
+    if not entry or not entry.get("undo"):
+        raise HTTPException(400, "this can't be undone (or was already undone)")
+    u = entry["undo"]
+    user = current_user(request)
+    try:
+        if u["type"] == "stage":
+            stages.set_stage(root, u["key"], u["stage"], user, u.get("file", ""))
+        elif u["type"] == "role":
+            _apply_role(u["file"], u.get("prev"))
+            if config_flag("auto_analyze", True):
+                trigger_background_analysis(reason=f"undo role change for {u['file']}")
+        elif u["type"] == "rubric":
+            save_role(u["slug"], u["prev"], replace=True)
+        elif u["type"] == "config":
+            cfg = load_config()
+            cfg.update(u["prev"])
+            save_config(cfg)
+        elif u["type"] == "restore":
+            dest = retention.from_trash(root, u["trashed"], input_dir())
+            if config_flag("auto_analyze", True):
+                trigger_background_analysis(reason=f"restored {dest.name}")
+        else:
+            raise HTTPException(400, f"unknown undo type {u['type']}")
+    except (FileNotFoundError, FileExistsError, ValueError) as exc:
+        raise HTTPException(409, str(exc))
+    audit.mark_undone(root, entry, user)
+    log.info("%s undid: %s", user, entry["summary"])
+    return {"status": "undone", "summary": entry["summary"]}
+
+
+# ----------------------------------------------------------------- alerts
+@app.get("/api/alerts")
+def alerts_list() -> dict:
+    return {"alerts": alerts.list_alerts(output_root())}
+
+
+@app.post("/api/alerts/{alert_id}/dismiss")
+def alerts_dismiss(alert_id: str, request: Request) -> dict:
+    if not alerts.dismiss(output_root(), alert_id, current_user(request)):
+        raise HTTPException(404, "no such open alert")
+    return {"status": "dismissed"}
+
+
+@app.post("/api/alerts/check-bounces")
+def alerts_check_bounces() -> dict:
+    """Look in the HR mailbox for emails to candidates that bounced."""
+    from email_bridge import check_bounces, email_ready
+    from screening_agent import _load_notices
+
+    ok, why = email_ready()
+    if not ok:
+        raise HTTPException(400, why)
+    root = output_root()
+    sent_to = {k.split(":", 1)[1] for k in _load_notices(root) if k.startswith("email:")}
+    try:
+        found = check_bounces(sent_to) if sent_to else []
+    except Exception as exc:  # noqa: BLE001
+        alerts.raise_alert(root, "bounce", f"Couldn't check the HR mailbox for bounced emails: {exc}",
+                           key="bounce-check", level="warn")
+        raise HTTPException(502, f"couldn't check the mailbox: {exc}")
+    alerts.clear(root, "bounce-check")
+    for b in found:
+        alerts.raise_alert(root, "bounce", f"An email to {b['to']} bounced: {b['reason']}",
+                           key=f"bounce:{b['message_id']}", once=True)
+    return {"bounces": len(found)}
+
+
+# -------------------------------------------------------------- retention
+@app.get("/api/retention")
+def retention_status() -> dict:
+    cfg = load_config()
+    return {**retention.settings(cfg),
+            "due": retention.due(cfg, input_dir(cfg), output_root(), state.last_results)}
+
+
+@app.post("/api/retention/delete")
+def retention_delete(payload: dict, request: Request) -> dict:
+    """Permanently delete CVs that are due. payload: {files, confirm: "DELETE"}."""
+    if payload.get("confirm") != "DELETE":
+        raise HTTPException(400, 'type DELETE to confirm; this can\'t be undone')
+    return _purge([str(f) for f in payload.get("files") or []], current_user(request))
+
+
+def _purge(files: list[str], user: str) -> dict:
+    cfg = load_config()
+    root = output_root()
+    due = {d["file"] for d in retention.due(cfg, input_dir(cfg), root, state.last_results)}
+    files = [f for f in files if f in due]
+    if not files:
+        raise HTTPException(400, "none of these CVs are due for deletion")
+    if _analysis_state.get("running"):
+        raise HTTPException(409, "a screening run is in progress; try again when it finishes")
+    out = retention.delete_cvs(input_dir(cfg), root, state.last_results, files)
+    _publish_results([])
+    audit.record(root, user, "retention_delete", f"{len(files)} CV(s)",
+                 f"permanently deleted {len(files)} CV(s) older than "
+                 f"{retention.settings(cfg)['delete_after_days']} days")
+    return out
+
+
+def _daily_housekeeping() -> None:
+    """Empty old trash; delete expired CVs if retention.auto_delete is on."""
+    while True:
+        try:
+            cfg = load_config()
+            rs = retention.settings(cfg)
+            retention.empty_trash(output_root(), rs["trash_days"])
+            if rs["auto_delete"] and rs["delete_after_days"] > 0:
+                due = retention.due(cfg, input_dir(cfg), output_root(), state.last_results)
+                if due:
+                    out = _purge([d["file"] for d in due], "system (auto delete)")
+                    log.info("auto delete: %d CV(s) removed", len(out["deleted"]))
+        except HTTPException:
+            pass
+        except Exception as exc:  # noqa: BLE001 — never kill the thread
+            alerts.raise_alert(output_root(), "retention", f"Automatic data deletion failed: {exc}",
+                               key="retention")
+        time.sleep(24 * 3600)
 
 
 @app.post("/api/analyze")
 def run_analysis() -> dict:
     started = time.time()
-    from job_validate import validate_configured_job
     from screening_agent import run_agent
 
     cfg = load_config()
     paths = resolve_paths(cfg)
-
-    # ---- job posting gate: refuse to screen against a bad/missing rubric --
-    v = validate_configured_job(cfg["job"].get("title", ""),
-                                cfg["job"].get("source_url", ""))
-    if v["status"] == "missing":
-        raise HTTPException(
-            409,
-            "No job posting configured. Send the job posting URL from the "
-            "careers page (e.g. https://soket.ai/careers/jobs/<slug>) — or pick "
-            "one via GET /api/jobs then POST /api/jobs/resolve {'choice': slug}.",
-        )
-    if v["status"] == "no_match":
-        options = ", ".join(j["slug"] for j in v["available"])
-        raise HTTPException(
-            409,
-            f"Configured job '{v['configured']}' does not match any opening on "
-            f"the careers page. Send the exact name/slug matching the job "
-            f"portal. Available: {options}",
-        )
-
-    summary = run_agent(cfg, paths)
+    if not _analysis_lock.acquire(blocking=False):
+        raise HTTPException(409, "an analysis is already running")
+    try:
+        if _analysis_state["running"]:
+            raise HTTPException(409, "an analysis is already running")
+        _analysis_state["running"] = True
+    finally:
+        _analysis_lock.release()
+    try:
+        summary = run_agent(cfg, paths)
+    except RuntimeError as exc:          # e.g. roles.yaml unreadable
+        raise HTTPException(500, str(exc))
+    finally:
+        with _analysis_lock:
+            _analysis_state["running"] = False
     results = summary.get("results", [])
-    state.last_results = sorted(
-        results, key=lambda r: (r.get("adjusted_score") or 0), reverse=True
-    )
-    state.last_run_at = _now()
-    state.trajectory = summary.get("trajectory", {})
-    for r in results:
-        state.evaluations[r["id"]] = r
+    _publish_results(results, summary.get("trajectory", {}))
 
     n_short = sum(1 for r in results if r["decision"] == "SHORTLIST")
     n_rej = sum(1 for r in results if r["decision"] == "REJECT")
     n_err = sum(1 for r in results if r["decision"] == "ERROR")
+    n_hold = sum(1 for r in results if r["decision"] == "ON_HOLD")
     return {
         "processed": len(results),
         "shortlisted": n_short,
         "rejected": n_rej,
+        "on_hold": n_hold,
         "errors": n_err,
         "llm_mode": summary.get("llm_mode", False),
         "duration_ms": round((time.time() - started) * 1000, 1),
-        "results": state.last_results,
+        "results": _with_notices(state.last_results),
     }
 
 
@@ -529,7 +1193,7 @@ def trajectory() -> dict:
 
 @app.get("/api/results")
 def results() -> dict:
-    return {"ran_at": state.last_run_at, "results": state.last_results}
+    return {"ran_at": state.last_run_at, "results": _with_notices(state.last_results)}
 
 
 @app.get("/api/candidates/{cid}")
@@ -551,7 +1215,7 @@ def report() -> dict:
 @app.get("/api/report/visual")
 def visual_report() -> FileResponse:
     """Self-contained HTML report with embedded charts."""
-    path = BASE_DIR / "output" / "report" / "report.html"
+    path = output_root() / "report" / "report.html"
     if not path.is_file():
         raise HTTPException(404, "no visual report yet — run /api/analyze first")
     return FileResponse(path, media_type="text/html")
@@ -559,14 +1223,17 @@ def visual_report() -> FileResponse:
 
 @app.get("/api/download/{file_path:path}")
 def download(file_path: str) -> FileResponse:
-    root = (BASE_DIR / "output").resolve()
+    root = output_root().resolve()
     target = (root / file_path).resolve()
-    if root != target and root not in target.parents:
-        raise HTTPException(403, "path outside output/")
+    allowed = [(root / sub).resolve() for sub in ("shortlist", "rejected", "report")]
+    if not any(a in target.parents for a in allowed):
+        raise HTTPException(403, "only files in shortlist/, rejected/ and report/ can be downloaded")
     if not target.is_file():
         raise HTTPException(404, "file not found")
     return FileResponse(target, filename=target.name)
 
+
+_load_saved_results()
 
 # ------------------------------------------------------------- dashboard
 if STATIC_DIR.is_dir():
@@ -583,6 +1250,18 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Resume Analysis Agent server")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--no-login", action="store_true",
+                    help="skip sign-in (only allowed with --host 127.0.0.1)")
     args = ap.parse_args()
+    if args.no_login:
+        if args.host not in ("127.0.0.1", "localhost"):
+            sys.exit("--no-login is only allowed when the server listens on 127.0.0.1")
+        LOGIN["required"] = False
+        log.warning("sign-in is OFF: anyone using this computer can open the dashboard")
+    elif not users().exists():
+        sys.exit("No dashboard users yet. Add one first:\n"
+                 "    .venv/bin/python agent.py user add you@yourcompany.com\n"
+                 "(or run with --no-login on this computer only)")
+    threading.Thread(target=_daily_housekeeping, name="housekeeping", daemon=True).start()
     log.info("dashboard: http://%s:%d  |  docs: http://%s:%d/docs", args.host, args.port, args.host, args.port)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")

@@ -138,102 +138,222 @@ def _is_noise_attachment(fname: str, part) -> bool:
     if lname.endswith(".txt"):
         try:
             payload = part.get_payload(decode=True) or b""
-            if len(payload) < 400:
+            if len(payload) < 200:   # the CV content check handles the rest
                 return True
         except Exception:  # noqa: BLE001
             pass
     return False
 
 
+INBOX_LOG_NAME = ".inbox_log.json"
+SEEN_NAME = ".email_seen_uids.json"
+MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
+
+
+def _attachment_text(fname: str, payload: bytes) -> str:
+    """Text of an attachment, read from a temporary copy ("" if unreadable)."""
+    import tempfile
+
+    from parser import extract_text
+
+    suffix = Path(fname).suffix.lower()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / f"attachment{suffix}"
+        path.write_bytes(payload)
+        try:
+            return extract_text(path)
+        except Exception:  # noqa: BLE001 — unreadable means "unsure", not a crash
+            return ""
+
+
+def _role_words() -> list[str]:
+    try:
+        from roles import open_roles
+        out = []
+        for r in open_roles().values():
+            out.append(r["title"].lower())
+            out.extend(r.get("signals", []))
+        return sorted(set(out), key=len, reverse=True)
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _append_inbox_log(log_path: Optional[Path], entries: list[dict]) -> None:
+    if not log_path or not entries:
+        return
+    try:
+        old = json.loads(log_path.read_text(encoding="utf-8")) if log_path.is_file() else []
+    except (OSError, json.JSONDecodeError):
+        old = []
+    try:
+        log_path.write_text(json.dumps((old + entries)[-300:], indent=1), encoding="utf-8")
+    except OSError as exc:
+        log.warning("could not write inbox log: %s", exc)
+
+
+def _save_attachment(dest_dir: Path, fname: str, payload: bytes, uid: str) -> str:
+    suffix = Path(fname).suffix.lower()
+    safe = re.sub(r"[^\w.\-]", "_", fname) or f"resume_{uid}{suffix}"
+    target = dest_dir / safe
+    if target.exists() and target.read_bytes() != payload:
+        n = 2
+        while (dest_dir / f"{Path(safe).stem}_{n}{suffix}").exists():
+            n += 1
+        target = dest_dir / f"{Path(safe).stem}_{n}{suffix}"
+    target.write_bytes(payload)
+    return target.name
+
+
+def judge_message(msg, uid: str, own: set[str], options: dict,
+                  role_words: Optional[list[str]] = None) -> dict:
+    """Decide what to do with one email. Pure: reads nothing from the network.
+
+    Returns {"uid", "from", "subject", "at", "verdict", "reasons",
+             "attachments": [{"name", "action", "why", "payload"?}]}.
+    verdict: "saved" (some attachment is a CV), "review" (a close call held
+    for HR), "skipped" (nothing to screen) or "no_attachment".
+    """
+    from mail_filter import (decide, email_signals, is_trusted, looks_like_cv,
+                             sender_block)
+
+    sender = _decode_hdr(msg.get("from", ""))
+    subject = _decode_hdr(msg.get("subject", ""))
+    entry = {"uid": uid, "from": sender[:120], "subject": subject[:200],
+             "at": msg.get("date", ""), "attachments": [], "reasons": []}
+    parts = []
+    for part in msg.iter_attachments():
+        fname = _decode_hdr(part.get_filename() or "")
+        if fname:
+            parts.append((fname, part))
+    if not any(Path(f).suffix.lower() in SUPPORTED_EXTENSIONS for f, _ in parts):
+        entry["verdict"] = "no_attachment"
+        return entry
+    blocked = sender_block(sender, own, options.get("ignore_senders") or [])
+    if blocked:
+        entry.update(verdict="skipped", reasons=[blocked])
+        return entry
+    body = ""
+    try:
+        b = msg.get_body(preferencelist=("plain", "html"))
+        body = b.get_content() if b else ""
+    except Exception:  # noqa: BLE001
+        pass
+    headers = {k.lower(): str(v) for k, v in msg.items()
+               if k.lower() in ("list-id", "list-unsubscribe", "precedence", "auto-submitted", "from")}
+    pos, neg = email_signals(subject, body, [f for f, _ in parts],
+                             role_words if role_words is not None else _role_words(), headers)
+    trusted = is_trusted(sender, options.get("trusted_senders") or [])
+    for fname, part in parts:
+        suffix = Path(fname).suffix.lower()
+        if suffix not in SUPPORTED_EXTENSIONS:
+            entry["attachments"].append({"name": fname, "action": "skip",
+                                         "why": f"{suffix or 'no'} file type is not read"})
+            continue
+        if _is_noise_attachment(fname, part):
+            entry["attachments"].append({"name": fname, "action": "skip",
+                                         "why": "a system or portal file, not a CV"})
+            continue
+        payload = part.get_payload(decode=True) or b""
+        if not payload:
+            continue
+        if len(payload) > MAX_ATTACHMENT_BYTES:
+            entry["attachments"].append({"name": fname, "action": "skip", "why": "larger than 15 MB"})
+            continue
+        cv = looks_like_cv(_attachment_text(fname, payload))
+        action, why = decide(cv, pos, neg, trusted)
+        entry["attachments"].append({"name": fname, "action": action, "why": why,
+                                     "payload": payload})
+    actions = {a["action"] for a in entry["attachments"]}
+    entry["verdict"] = "saved" if "save" in actions else "review" if "review" in actions else "skipped"
+    entry["reasons"] = pos + neg
+    return entry
+
+
 def fetch_email_cvs(dest_dir: Path, since_hours: int = 24 * 30,
                     subject_filter: Optional[str] = None,
-                    mark_seen: bool = True, limit: int = 50) -> dict:
-    """Download resume attachments from the CV inbox into dest_dir.
+                    mark_seen: bool = True, limit: int = 100,
+                    log_path: Optional[Path] = None, options: Optional[dict] = None) -> dict:
+    """Save the CVs from new emails in the CV inbox into dest_dir.
 
-    Returns {"fetched": [names], "skipped": [names], "errors": [...]}.
-    Only unseen messages with supported attachment types are considered.
+    Every unread email from the last since_hours is looked at once (tracked by
+    its permanent IMAP UID). Only attachments that pass mail_filter are saved;
+    emails that gave a CV are marked read, the rest stay unread for people.
+    Decisions go to log_path. Returns {"fetched", "skipped", "review",
+    "errors", "subjects"}.
     """
     cfg = load_email_config()
     box = cfg["cv_inbox"]
     imap_host, _, _ = _provider_for(box["email"])
     dest_dir.mkdir(parents=True, exist_ok=True)
+    options = options or {}
+    own = {box["email"].lower(), cfg["hr_outbox"]["email"].lower()}
 
-    fetched, skipped, errors = [], [], []
+    fetched, skipped, review, errors, logged = [], [], [], [], []
     subjects_out: dict[str, str] = {}   # saved file -> email subject it came with
-    seen_marker = dest_dir.parent / ".email_seen_uids.json"
-    # marker maps uid -> [saved filenames]; entries whose files have vanished
-    # from disk are dropped so those emails get re-fetched (self-healing)
-    seen_uids: dict[str, list[str]] = {}
-    if seen_marker.is_file():
-        try:
-            raw = json.loads(seen_marker.read_text())
-            if isinstance(raw, list):          # legacy format: bare uid list
-                seen_uids = {u: [] for u in raw}
-            elif isinstance(raw, dict):
-                seen_uids = {str(k): list(v) for k, v in raw.items()}
-        except (json.JSONDecodeError, OSError):
-            seen_uids = {}
-    # drop stale entries: uid counts as processed only if its file still exists
-    seen_uids = {
-        uid: files for uid, files in seen_uids.items()
-        if any((dest_dir / f).is_file() for f in files)
-    }
-
+    seen_marker = (log_path.parent if log_path else dest_dir.parent) / SEEN_NAME
+    seen: dict = {}
+    try:
+        raw = json.loads(seen_marker.read_text()) if seen_marker.is_file() else {}
+        seen = raw if isinstance(raw, dict) and "uids" in raw else {}
+    except (json.JSONDecodeError, OSError):
+        seen = {}
     since_date = time.strftime("%d-%b-%Y", time.gmtime(time.time() - since_hours * 3600))
+    role_words = _role_words()
+    no_attachment = 0
 
     mail = imaplib.IMAP4_SSL(imap_host)
     try:
         mail.login(box["email"], box["password"])
-        mail.select("INBOX")
-        query = f'(SINCE {since_date} UNSEEN)'
-        typ, data = mail.search(None, query)
+        typ, sel = mail.select("INBOX")
+        validity = ""
+        try:
+            validity = mail.response("UIDVALIDITY")[1][0].decode()
+        except Exception:  # noqa: BLE001
+            pass
+        if seen.get("validity") != validity:     # mailbox was rebuilt: UIDs mean new things
+            seen = {"validity": validity, "uids": {}}
+        typ, data = mail.uid("search", None, f"(SINCE {since_date} UNSEEN)")
         if typ != "OK":
             raise EmailConfigError(f"IMAP search failed: {typ}")
-        uids = data[0].split()[-limit:]
-        log.info("cv inbox: %d unseen message(s) since %s", len(uids), since_date)
-
-        for uid in uids:
-            if uid.decode() in seen_uids:
+        new_uids = [u.decode() for u in data[0].split() if u.decode() not in seen["uids"]]
+        log.info("cv inbox: %d new unread email(s) since %s", len(new_uids), since_date)
+        if len(new_uids) > limit:
+            log.info("cv inbox: looking at the oldest %d now, the rest on the next run", limit)
+        for uid in new_uids[:limit]:
+            typ, msg_data = mail.uid("fetch", uid, "(BODY.PEEK[])")
+            raw_msg = next((p[1] for p in msg_data or [] if isinstance(p, tuple)), None)
+            if typ != "OK" or raw_msg is None:
                 continue
-            typ, msg_data = mail.fetch(uid, "(RFC822)")
-            if typ != "OK" or not msg_data or msg_data[0] is None:
+            msg = BytesParser(policy=policy.default).parsebytes(raw_msg)
+            if subject_filter and subject_filter.lower() not in _decode_hdr(
+                    msg.get("subject", "")).lower():
                 continue
-            raw = msg_data[0][1]
-            msg = BytesParser(policy=policy.default).parsebytes(raw)
-            subject = _decode_hdr(msg.get("subject", ""))
-
-            if subject_filter and subject_filter.lower() not in subject.lower():
+            entry = judge_message(msg, uid, own, options, role_words)
+            seen["uids"][uid] = entry["verdict"]
+            if entry["verdict"] == "no_attachment":
+                no_attachment += 1
                 continue
-
-            got_any = False
-            for part in msg.iter_attachments():
-                fname = part.get_filename() or ""
-                fname = _decode_hdr(fname)
-                suffix = Path(fname).suffix.lower()
-                if suffix not in SUPPORTED_EXTENSIONS:
-                    if fname:
-                        skipped.append(fname)
-                    continue
-                # filter out portal/system noise: metadata sidecars, tiny
-                # auto-generated txt files that are not real resumes
-                if _is_noise_attachment(fname, part):
-                    skipped.append(fname)
-                    log.info("skipped noise attachment %r from %r", fname, subject[:50])
-                    continue
-                safe = re.sub(r"[^\w.\-]", "_", fname) or f"resume_{uid.decode()}{suffix}"
-                target = dest_dir / safe
-                payload = part.get_payload(decode=True)
-                if not payload:
-                    continue
-                target.write_bytes(payload)
-                fetched.append(safe)
-                subjects_out[safe] = subject[:200]   # role signal for job matching
-                got_any = True
-                log.info("saved attachment %r from email %r", safe, subject[:60])
-            if got_any and mark_seen:
-                mail.store(uid, "+FLAGS", "\\Seen")
-                seen_uids[uid.decode()] = list(fetched)
-    except imaplib.IMAP4.error as exc:
+            for a in entry["attachments"]:
+                payload = a.pop("payload", None)
+                if a["action"] == "save" and payload:
+                    name = _save_attachment(dest_dir, a["name"], payload, uid)
+                    a["saved_as"] = name
+                    fetched.append(name)
+                    subjects_out[name] = entry["subject"]   # role signal for matching
+                    log.info("saved CV %r from %r: %s", name, entry["subject"][:60], a["why"])
+                elif a["action"] == "review":
+                    review.append(a["name"])
+                    log.info("held %r for HR review: %s", a["name"], a["why"])
+                else:
+                    skipped.append(a["name"])
+                    log.info("skipped %r: %s", a["name"], a["why"])
+            if entry["verdict"] == "skipped" and not entry["attachments"]:
+                log.info("skipped email %r: %s", entry["subject"][:60], "; ".join(entry["reasons"]))
+            if entry["verdict"] == "saved" and mark_seen:
+                mail.uid("store", uid, "+FLAGS", "\\Seen")
+            entry["checked_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            logged.append(entry)
+    except (imaplib.IMAP4.error, OSError) as exc:
         errors.append(f"IMAP auth/connection error: {exc}")
         log.error("IMAP failed: %s (check password / app-password / IMAP enabled)", exc)
     finally:
@@ -242,12 +362,65 @@ def fetch_email_cvs(dest_dir: Path, since_hours: int = 24 * 30,
         except Exception:  # noqa: BLE001
             pass
 
+    # keep the most recent 5000 UIDs: enough to never look at an email twice
+    if len(seen.get("uids", {})) > 5000:
+        keep = sorted(seen["uids"], key=int)[-5000:]
+        seen["uids"] = {u: seen["uids"][u] for u in keep}
     try:
-        seen_marker.write_text(json.dumps(seen_uids, indent=0))
+        seen_marker.write_text(json.dumps(seen))
     except OSError:
         pass
-    return {"fetched": fetched, "skipped": skipped, "errors": errors,
-            "subjects": subjects_out}
+    _append_inbox_log(log_path, logged)
+    if no_attachment:
+        log.info("cv inbox: %d email(s) had no attachment and were left alone", no_attachment)
+    return {"fetched": fetched, "skipped": skipped, "review": review, "errors": errors,
+            "subjects": subjects_out, "no_attachment": no_attachment}
+
+
+def fetch_by_uid(uid: str, dest_dir: Path, log_path: Optional[Path] = None) -> list[str]:
+    """HR says "screen it anyway": save every readable attachment of one email."""
+    cfg = load_email_config()
+    box = cfg["cv_inbox"]
+    imap_host, _, _ = _provider_for(box["email"])
+    if not re.fullmatch(r"\d+", uid):
+        raise ValueError("bad email id")
+    saved = []
+    mail = imaplib.IMAP4_SSL(imap_host)
+    try:
+        mail.login(box["email"], box["password"])
+        mail.select("INBOX")
+        typ, msg_data = mail.uid("fetch", uid, "(BODY.PEEK[])")
+        raw_msg = next((p[1] for p in msg_data or [] if isinstance(p, tuple)), None)
+        if typ != "OK" or raw_msg is None:
+            raise FileNotFoundError("that email is no longer in the inbox")
+        msg = BytesParser(policy=policy.default).parsebytes(raw_msg)
+        for part in msg.iter_attachments():
+            fname = _decode_hdr(part.get_filename() or "")
+            payload = part.get_payload(decode=True) or b""
+            if Path(fname).suffix.lower() in SUPPORTED_EXTENSIONS and payload \
+                    and len(payload) <= MAX_ATTACHMENT_BYTES:
+                saved.append(_save_attachment(dest_dir, fname, payload, uid))
+        if saved:
+            mail.uid("store", uid, "+FLAGS", "\\Seen")
+    finally:
+        try:
+            mail.logout()
+        except Exception:  # noqa: BLE001
+            pass
+    if log_path and log_path.is_file():
+        try:
+            entries = json.loads(log_path.read_text(encoding="utf-8"))
+            for e in entries:
+                if e.get("uid") == uid:
+                    e["verdict"] = "saved"
+                    e["accepted_by_hr"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    for a in e.get("attachments", []):
+                        if a["name"] in saved or a["action"] != "skip":
+                            a["action"] = "save"
+            log_path.write_text(json.dumps(entries, indent=1), encoding="utf-8")
+        except (OSError, json.JSONDecodeError):
+            pass
+    return saved
 
 
 # ------------------------------------------------------------------ sending
@@ -280,13 +453,24 @@ def notify_hr(shortlisted: list[dict], job_title: str, report_path: Optional[Pat
                 ),
             }
 
-    rows = "\n".join(
-        f"{i}. {c['name']} — score {c.get('score', '?')}/100"
-        + (f" ({c['email']})" if c.get("email") else "")
-        + (f"\n   Applied for: {c['target_role']}" if c.get("target_role") else "")
-        + (f"\n   Matched: {', '.join(c['matched_required'])}" if c.get("matched_required") else "")
-        for i, c in enumerate(shortlisted, 1)
-    )
+    def _row(i: int, c: dict, show_role: bool) -> str:
+        return (f"{i}. {c['name']} — score {c.get('score', '?')}/100"
+                + (f" ({c['email']})" if c.get("email") else "")
+                + (f"\n   Applied for: {c['target_role']}" if show_role and c.get("target_role") else "")
+                + (f"\n   Matched: {', '.join(c['matched_required'])}" if c.get("matched_required") else ""))
+
+    by_role: dict[str, list[dict]] = {}
+    for c in shortlisted:
+        by_role.setdefault(c.get("target_role") or "Unassigned role", []).append(c)
+    if len(by_role) > 1:
+        # several roles: one section per role, best score first
+        rows = "\n\n".join(
+            f"{role} ({len(cands)})\n" + "\n".join(
+                _row(i, c, False) for i, c in enumerate(
+                    sorted(cands, key=lambda c: -(c.get("score") or 0)), 1))
+            for role, cands in sorted(by_role.items()))
+    else:
+        rows = "\n".join(_row(i, c, True) for i, c in enumerate(shortlisted, 1))
 
     tag = "[TEST] " if test_send else ""
     banner = ("\n⚠ TEST MESSAGE — the candidate list below is synthetic delivery-check "
@@ -337,63 +521,187 @@ def notify_hr(shortlisted: list[dict], job_title: str, report_path: Optional[Pat
 
 
 # ------------------------------------------------------ candidate status mail
-def notify_candidate_rejection(candidate: dict, job_title: str,
-                               dry_run: bool = False) -> dict:
-    """Send a candidate the (polite) 'not moving forward' update.
+CANDIDATE_EMAIL_KINDS = ("reject", "advance")
 
-    candidate: {name, email, file?, target_role?}
-    Never reveals scores or skill-level feedback — only the decision.
+
+def email_ready() -> tuple[bool, str]:
+    """(True, "") when email_config.json can send mail, else (False, why not)."""
+    if not CREDS_PATH.exists():
+        return False, "email is not set up (no email_config.json)"
+    try:
+        cfg = load_email_config()
+        _provider_for(cfg["hr_outbox"]["email"])
+        if not cfg["hr_outbox"].get("password"):
+            return False, "hr_outbox has no password in email_config.json"
+    except Exception as exc:  # noqa: BLE001 — bad config is reported, not raised
+        return False, f"email_config.json problem: {exc}"
+    return True, ""
+
+
+def candidate_email(kind: str, candidate: dict, role: str,
+                    automatic: bool = False, booking_url: str = "") -> dict:
+    """Default subject and body for a candidate status email.
+
+    kind: "reject" (not moving forward) or "advance" (moved to the next stage).
+    Never reveals scores or skill-level feedback, only the decision.
     """
-    name = (candidate.get("name") or "there").split()[0].title()
-    to_addr = (candidate.get("email") or "").strip()
-    if not to_addr:
-        return {"sent": False, "reason": "no email address on resume"}
+    if kind not in CANDIDATE_EMAIL_KINDS:
+        raise ValueError(f"unknown email kind '{kind}'")
+    name = candidate.get("first_name") or (candidate.get("name") or "there").split()[0].title()
+    if kind == "reject":
+        subject = f"Update on your application — {role}"
+        body = (
+            f"Hi {name},\n\n"
+            f"Thank you for applying for the {role} position at Soket AI and for "
+            f"the time you put into your application.\n\n"
+            f"After careful review, we have decided not to move forward with your "
+            f"candidacy for this role at this time. This was a competitive process "
+            f"with many strong applicants, and unfortunately we cannot offer "
+            f"everyone a next round.\n\n"
+            f"We genuinely appreciate your interest in Soket AI and would encourage "
+            f"you to keep an eye on our careers page and apply for future openings "
+            f"that match your background: https://soket.ai/careers\n\n"
+            f"We wish you all the best in your search.\n\n"
+            f"Warm regards,\nThe Soket AI Recruiting Team\n"
+        )
+    else:
+        subject = f"Next steps for your application — {role}"
+        body = (
+            f"Hi {name},\n\n"
+            f"Thank you for applying for the {role} position at Soket AI.\n\n"
+            f"We enjoyed reading your application and are happy to let you know "
+            f"that you have moved to the next stage of our hiring process.\n\n"
+            + (f"Please pick a time for your next conversation with us here:\n"
+               f"{booking_url}\n\n"
+               f"If none of the times work for you, just reply to this email.\n\n"
+               if booking_url else
+               f"A member of our team will contact you shortly to schedule the next "
+               f"step. If there are dates or times that do not work for you, just "
+               f"reply to this email.\n\n") +
+            f"We look forward to speaking with you.\n\n"
+            f"Warm regards,\nThe Soket AI Recruiting Team\n"
+        )
+    if automatic:
+        body += "(this message was sent automatically)\n"
+    return {"subject": subject, "body": body}
 
-    role = candidate.get("target_role") or job_title
+
+def send_candidate_email(to_addr: str, subject: str, body: str,
+                         dry_run: bool = False) -> dict:
+    """Send one plain-text email to a candidate from hr_outbox."""
+    return send_candidate_emails([(to_addr, subject, body)], dry_run=dry_run)[0]
+
+
+def send_candidate_emails(messages: list[tuple[str, str, str]],
+                          dry_run: bool = False) -> list[dict]:
+    """Send several (to, subject, body) emails over one connection.
+
+    Returns one result per message, in order. A failure on one message does
+    not stop the rest; a failed connection or login fails them all.
+    """
+    results: list[Optional[dict]] = [None] * len(messages)
+    todo = []
+    for i, (to_addr, subject, body) in enumerate(messages):
+        to_addr = (to_addr or "").strip()
+        if not to_addr:
+            results[i] = {"sent": False, "reason": "no email address on resume"}
+        elif dry_run:
+            log.info("DRY-RUN candidate email: would send '%s' to %s", subject, to_addr)
+            results[i] = {"sent": False, "dry_run": True, "to": to_addr, "subject": subject}
+        else:
+            todo.append((i, to_addr, subject, body))
+    if not todo:
+        return results  # type: ignore[return-value]
+
     cfg = load_email_config()
     out = cfg["hr_outbox"]
     _, smtp_host, smtp_port = _provider_for(out["email"])
-
-    msg = EmailMessage()
-    msg["Subject"] = f"Update on your application — {role}"
-    msg["From"] = out["email"]
-    msg["To"] = to_addr
-    msg.set_content(
-        f"Hi {name},\n\n"
-        f"Thank you for applying for the {role} position at Soket AI and for "
-        f"the time you put into your application.\n\n"
-        f"After careful review, we have decided not to move forward with your "
-        f"candidacy for this role at this time. This was a competitive process "
-        f"with many strong applicants, and unfortunately we cannot offer "
-        f"everyone a next round.\n\n"
-        f"We genuinely appreciate your interest in Soket AI and would encourage "
-        f"you to keep an eye on our careers page and apply for future openings "
-        f"that match your background: https://soket.ai/careers\n\n"
-        f"We wish you all the best in your search.\n\n"
-        f"Warm regards,\nThe Soket AI Recruiting Team\n"
-        f"(this message was sent automatically)\n"
-    )
-
-    if dry_run:
-        log.info("DRY-RUN rejection email: would send '%s' to %s",
-                 msg["Subject"], to_addr)
-        return {"sent": False, "dry_run": True, "to": to_addr,
-                "subject": msg["Subject"]}
-
     ctx = ssl.create_default_context()
     try:
         if smtp_port == 465:
-            with smtplib.SMTP_SSL(smtp_host, smtp_port, context=ctx, timeout=30) as s:
-                s.login(out["email"], out["password"])
-                s.send_message(msg)
+            conn = smtplib.SMTP_SSL(smtp_host, smtp_port, context=ctx, timeout=30)
         else:
-            with smtplib.SMTP(smtp_host, smtp_port, timeout=30) as s:
+            conn = smtplib.SMTP(smtp_host, smtp_port, timeout=30)
+        with conn as s:
+            if smtp_port != 465:
                 s.starttls(context=ctx)
-                s.login(out["email"], out["password"])
-                s.send_message(msg)
-    except Exception as exc:  # noqa: BLE001 — never fatal to the run
-        log.error("rejection email failed to %s: %s", to_addr, exc)
-        return {"sent": False, "error": str(exc)}
+            s.login(out["email"], out["password"])
+            for i, to_addr, subject, body in todo:
+                msg = EmailMessage()
+                msg["Subject"] = subject
+                msg["From"] = out["email"]
+                msg["To"] = to_addr
+                msg.set_content(body)
+                try:
+                    s.send_message(msg)
+                    results[i] = {"sent": True, "to": to_addr, "subject": subject}
+                    log.info("candidate email sent to %s: %s", to_addr, subject)
+                except Exception as exc:  # noqa: BLE001 — keep sending the rest
+                    log.error("candidate email failed to %s: %s", to_addr, exc)
+                    results[i] = {"sent": False, "to": to_addr, "error": str(exc)}
+    except Exception as exc:  # noqa: BLE001 — reported to the caller, never raised
+        log.error("could not send candidate emails: %s", exc)
+        for i, to_addr, _subject, _body in todo:
+            if results[i] is None:
+                results[i] = {"sent": False, "to": to_addr, "error": str(exc)}
+    return results  # type: ignore[return-value]
 
-    log.info("rejection notice sent to %s (%s)", to_addr, candidate.get("file", ""))
-    return {"sent": True, "to": to_addr, "subject": msg["Subject"]}
+
+def check_bounces(known_addresses: set[str], since_days: int = 14) -> list[dict]:
+    """Find 'could not deliver' replies in the HR outbox for addresses we emailed.
+
+    Reads without marking anything as read. Returns
+    [{"to", "reason", "at", "message_id"}]. Raises on connection problems.
+    """
+    cfg = load_email_config()
+    out = cfg["hr_outbox"]
+    imap_host, _, _ = _provider_for(out["email"])
+    known = {a.strip().lower() for a in known_addresses if a}
+    found = []
+    since = time.strftime("%d-%b-%Y", time.gmtime(time.time() - since_days * 86400))
+    imap = imaplib.IMAP4_SSL(imap_host, 993)
+    try:
+        imap.login(out["email"], out["password"])
+        imap.select("INBOX", readonly=True)
+        _, data = imap.search(None, f'(SINCE {since} OR FROM "mailer-daemon" FROM "postmaster")')
+        for num in (data[0] or b"").split()[-200:]:
+            _, msg_data = imap.fetch(num, "(BODY.PEEK[])")
+            raw = next((p[1] for p in msg_data if isinstance(p, tuple)), b"")
+            msg = BytesParser(policy=policy.default).parsebytes(raw)
+            text = raw.decode("utf-8", errors="replace")
+            recips = set()
+            for hdr in msg.get_all("X-Failed-Recipients", []) or []:
+                recips.update(a.strip().lower() for a in str(hdr).split(","))
+            recips.update(m.lower() for m in re.findall(
+                r"(?im)^Final-Recipient:\s*rfc822;\s*<?([^>\s]+)>?", text))
+            hits = recips & known
+            if not hits:   # fall back to any known address in the bounce text
+                hits = {a for a in known if a in text.lower()}
+            reason = ""
+            m = re.search(r"(?im)^Diagnostic-Code:\s*(?:smtp;)?\s*(.+)$", text)
+            if m:
+                reason = m.group(1).strip()[:200]
+            for to in sorted(hits):
+                found.append({"to": to, "reason": reason or _decode_hdr(msg.get("Subject", "")),
+                              "at": msg.get("Date", ""),
+                              "message_id": (msg.get("Message-ID") or f"num-{num.decode()}").strip()})
+    finally:
+        try:
+            imap.logout()
+        except Exception:  # noqa: BLE001
+            pass
+    return found
+
+
+def notify_candidate_rejection(candidate: dict, job_title: str,
+                               dry_run: bool = False) -> dict:
+    """The automatic 'not moving forward' update (notifications.reject_emails)."""
+    if not (candidate.get("email") or "").strip():
+        return {"sent": False, "reason": "no email address on resume"}
+    role = candidate.get("target_role") or job_title
+    mail = candidate_email("reject", candidate, role, automatic=True)
+    out = send_candidate_email(candidate["email"], mail["subject"], mail["body"],
+                               dry_run=dry_run)
+    if out.get("sent"):
+        log.info("rejection notice sent (%s)", candidate.get("file", ""))
+    return out

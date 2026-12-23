@@ -135,10 +135,12 @@ def cmd_run(args: argparse.Namespace) -> int:
                                             -(x.get("adjusted_score") or 0)),
                     reverse=False):
         if r["decision"] == "ON_HOLD" or r.get("adjusted_score") is None:
-            print(f"  ----  {'ON_HOLD':<10} {r['name']}  ({'would ask' if args.dry_run else 'asked'} which role they applied for)")
+            print(f"  ----  {'ON_HOLD':<10} {r['name']}  ({r.get('note', 'no role yet')})")
             continue
         adj = f"{r['adjusted_score']:>5}" if r.get("adjusted_score") != r.get("rule_score") else f"{r['rule_score']:>5} "
-        print(f"{adj}  {r['decision']:<10} {r['name']}")
+        role = f"  [{r['target_role']}]" if r.get("target_role") else ""
+        flag = "  ⚑ role needs HR review" if r.get("needs_review") else ""
+        print(f"{adj}  {r['decision']:<10} {r['name']}{role}{flag}")
     return 0
 
 
@@ -207,8 +209,11 @@ def _unprocessed_uploads(paths: dict) -> list[str]:
         from dedup import DuplicateRegistry, content_hash_of
         from parser import extract_text
         from role_askback import PendingRoles
+        from roles import RoleAssignments, held_cvs
         registry = DuplicateRegistry(paths["output_root"])
         pending = PendingRoles(paths["output_root"])
+        held = held_cvs(paths["output_root"])
+        assigned = RoleAssignments(paths["output_root"])
         fresh = []
         for f in sorted(paths["input_dir"].glob("*")):
             if not f.is_file() or f.name.startswith("."):
@@ -224,6 +229,8 @@ def _unprocessed_uploads(paths: dict) -> list[str]:
                 continue                      # already scored
             if pending.get(digest) is not None:
                 continue                      # ON_HOLD awaiting candidate's role reply
+            if held.get(f.name) == digest and not assigned.get(f.name):
+                continue                      # ON_HOLD until HR assigns a role
             fresh.append(f.name)
         return fresh
     except Exception as exc:  # noqa: BLE001 — detection must never kill watch mode
@@ -358,6 +365,111 @@ def cmd_inbox(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_roles(args: argparse.Namespace) -> int:
+    """List role rubrics and check them against the skills list and careers page."""
+    cfg = load_config(Path(args.config))
+    paths = resolve_paths(cfg, Path(args.config).resolve().parent)
+    from roles import careers_check, load_roles, unknown_skills
+
+    roles = load_roles()
+    if not roles:
+        print(f"single-job mode: no roles in roles.yaml; every CV is scored against "
+              f"'{cfg['job'].get('title', '')}' from config.yaml")
+        return 0
+    problems = 0
+    for r in roles.values():
+        bad = unknown_skills(r)
+        problems += bool(bad)
+        cutoff = r["thresholds"].get("shortlist_score", cfg["thresholds"].get("shortlist_score", 60))
+        print(f"{r['status']:<9} {r['slug']:<38} {r['title']}")
+        print(f"          must: {', '.join(r['must_have_skills']) or '—'} | "
+              f"required: {', '.join(r['required_skills'])} | "
+              f"{r['min_years_experience']:g}+ yrs | cutoff {cutoff}")
+        if bad:
+            print(f"          ⚠ unknown skills: {', '.join(bad)}")
+    check = careers_check(roles, paths["output_root"], refresh=args.refresh)
+    if check.get("error"):
+        print(f"\ncareers page: not checked ({check['error']})")
+    else:
+        for job in check["missing_rubric"]:
+            problems += 1
+            print(f"\n⚠ open on the careers page with no rubric: {job['slug']} ({job['title']})")
+        for slug in check["not_on_site"]:
+            print(f"\n⚠ {slug} is not on the careers page any more; set status: closed if it is filled")
+        if not check["missing_rubric"] and not check["not_on_site"]:
+            print(f"\ncareers page: every opening has a rubric (checked {check['checked_at']})")
+    return 1 if problems else 0
+
+
+def cmd_user(args: argparse.Namespace) -> int:
+    """Manage dashboard sign-in accounts (users.json)."""
+    import getpass
+
+    from auth import Users
+
+    store = Users()
+    if args.action == "list":
+        rows = store.list()
+        if not rows:
+            print("no users yet: python agent.py user add you@yourcompany.com")
+        for u in rows:
+            print(f"{u['email']:<36} {u['name']:<24} added {u['created']}")
+        return 0
+    if not args.email:
+        print("give an email address", file=sys.stderr)
+        return 2
+    if args.action == "remove":
+        if store.remove(args.email):
+            print(f"removed {args.email} (they are signed out when the server restarts)")
+            return 0
+        print(f"no user {args.email}", file=sys.stderr)
+        return 1
+    password = getpass.getpass(f"Password for {args.email}: ")
+    if password != getpass.getpass("Type it again: "):
+        print("the passwords don't match", file=sys.stderr)
+        return 1
+    try:
+        store.add(args.email, password, name=args.name or "")
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    print(f"saved {args.email}. They can now sign in to the dashboard.")
+    return 0
+
+
+def cmd_purge(args: argparse.Namespace) -> int:
+    """Delete CVs older than retention.delete_after_days (not in interview/offer/hired)."""
+    import retention
+
+    cfg = load_config(Path(args.config))
+    paths = resolve_paths(cfg, Path(args.config).resolve().parent)
+    root = paths["output_root"]
+    try:
+        rows = json.loads((root / ".last_results.json").read_text(encoding="utf-8")).get("results", [])
+    except (OSError, json.JSONDecodeError):
+        rows = []
+    rs = retention.settings(cfg)
+    if rs["delete_after_days"] <= 0:
+        print("retention.delete_after_days is 0: nothing is ever deleted")
+        return 0
+    due = retention.due(cfg, paths["input_dir"], root, rows)
+    if not due:
+        print(f"no CVs older than {rs['delete_after_days']} days")
+        return 0
+    for d in due:
+        print(f"{d['received']}  {d['age_days']:>4} days  {d['stage']:<10} {d['file']}  {d['name']}")
+    if not args.yes:
+        print(f"\n{len(due)} CV(s) would be deleted for good. Run again with --yes to delete them.")
+        return 0
+    out = retention.delete_cvs(paths["input_dir"], root, rows, [d["file"] for d in due])
+    import audit
+    audit.record(root, "command line", "retention_delete", f"{len(due)} CV(s)",
+                 f"permanently deleted {len(due)} CV(s) older than {rs['delete_after_days']} days")
+    print(f"deleted {len(out['deleted'])} CV(s) and {len(out['removed_files'])} file(s). "
+          "Restart the dashboard to refresh its table.")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default=str(DEFAULT_CONFIG), help="path to config.yaml")
@@ -394,6 +506,20 @@ def main() -> int:
     p_inbox.add_argument("--send", action="store_true",
                          help="ACTUALLY send emails (default is dry-run drafting)")
     p_inbox.set_defaults(func=cmd_inbox)
+
+    p_roles = sub.add_parser("roles", help="list role rubrics and check them against the careers page")
+    p_roles.add_argument("--refresh", action="store_true", help="re-read the careers page now")
+    p_roles.set_defaults(func=cmd_roles)
+
+    p_user = sub.add_parser("user", help="manage dashboard sign-in accounts")
+    p_user.add_argument("action", choices=["add", "list", "remove"])
+    p_user.add_argument("email", nargs="?")
+    p_user.add_argument("--name", help="display name (with add)")
+    p_user.set_defaults(func=cmd_user)
+
+    p_purge = sub.add_parser("purge", help="delete CVs older than retention.delete_after_days")
+    p_purge.add_argument("--yes", action="store_true", help="actually delete (default: list only)")
+    p_purge.set_defaults(func=cmd_purge)
 
     args = ap.parse_args()
     return args.func(args)

@@ -50,7 +50,9 @@ DEGREE_LEVELS = {
 }
 FIELD_KEYWORDS = [
     "computer science", "software engineering", "information technology",
-    "computer engineering", "data science", "electronics", "electrical",
+    "computer engineering", "data science", "artificial intelligence", "machine learning",
+    "cybersecurity", "cyber security", "information security", "computational linguistics",
+    "information science", "linguistics", "electronics", "electrical",
     "mechanical", "civil", "mathematics", "statistics", "physics", "chemistry",
     "biology", "business administration", "commerce", "finance", "economics",
     "accounting", "marketing", "human resources", "arts", "psychology",
