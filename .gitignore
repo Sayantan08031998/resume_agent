@@ -1,5 +1,6 @@
 # --- secrets: never commit ---
 email_config.json
+users.json
 inbox.yaml
 .env
 

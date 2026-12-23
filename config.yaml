@@ -64,6 +64,17 @@ output:
   copy_mode: true
   include_debug_dump: false
 notifications:
-  reject_emails: true
+  reject_emails: false
+  ask_candidate_for_role: false
+  interview_booking_url: ''  # e.g. a Calendly or Google Calendar booking page; used in next-stage emails
+inbox:
+  # Which emails in the CV inbox are screened. Each attachment must read like a CV;
+  # see README "Which emails are screened".
+  ignore_senders: []         # addresses or domains never screened, e.g. [vendor.com, billing@x.com]
+  trusted_senders: []        # job portals or recruiters whose attachments are always CVs, e.g. [naukri.com]
+retention:
+  delete_after_days: 180     # CVs older than this can be deleted (0 = never)
+  auto_delete: false         # true: the dashboard server deletes them once a day
+  trash_days: 30             # CVs deleted from the dashboard can be restored for this long
 server:
   auto_analyze: true
